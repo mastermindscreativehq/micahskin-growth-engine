@@ -12,8 +12,20 @@ const {
 } = require('../controllers/leadsController')
 const requireAuth = require('../middleware/requireAuth')
 const prisma = require('../lib/prisma')
+const { getSkinImageFile } = require('../controllers/skinImageFileController')
 
 const router = Router()
+
+// Fields safe to return to the admin UI. fileUrl (token-bearing Telegram link)
+// and telegramFileId are deliberately excluded.
+const SKIN_IMAGE_PUBLIC_SELECT = {
+  id: true,
+  leadId: true,
+  mimeType: true,
+  uploadedAt: true,
+  status: true,
+  notes: true,
+}
 
 // Public: form submission from the landing page
 router.post('/', createLead)
@@ -181,6 +193,7 @@ router.get('/:id/skin-images', requireAuth, async (req, res) => {
     const images = await prisma.leadSkinImage.findMany({
       where:   { leadId: req.params.id },
       orderBy: { uploadedAt: 'asc' },
+      select:  SKIN_IMAGE_PUBLIC_SELECT,
     })
     return res.json({ success: true, images })
   } catch (err) {
@@ -188,6 +201,10 @@ router.get('/:id/skin-images', requireAuth, async (req, res) => {
     return res.status(500).json({ success: false, message: 'Failed to fetch images' })
   }
 })
+
+// GET /api/leads/:id/skin-images/:imageId/file — authenticated photo bytes.
+// Fetches a fresh Telegram download per request; never exposes Telegram URLs.
+router.get('/:id/skin-images/:imageId/file', requireAuth, getSkinImageFile)
 
 // PATCH /api/leads/:id/skin-images/:imageId — admin updates status / notes
 router.patch('/:id/skin-images/:imageId', requireAuth, async (req, res) => {
@@ -205,6 +222,7 @@ router.patch('/:id/skin-images/:imageId', requireAuth, async (req, res) => {
         ...(status !== undefined ? { status } : {}),
         ...(notes  !== undefined ? { notes }  : {}),
       },
+      select: SKIN_IMAGE_PUBLIC_SELECT,
     })
 
     // If admin marked reviewed, check whether all images for this lead are reviewed

@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react'
-import { fetchSkinImages, updateSkinImage } from '../api/index.js'
+import { fetchSkinImages, updateSkinImage, fetchSkinImageFile } from '../api/index.js'
 
 const STATUS_STYLE = {
   uploaded: 'bg-blue-100 text-blue-700',
@@ -13,12 +13,111 @@ const REVIEW_STATUS_STYLE = {
   not_required: 'bg-gray-100 text-gray-500',
 }
 
+const BLOB_URL_LIFETIME_MS = 5 * 60 * 1000
+
 function fmtDateTime(iso) {
   if (!iso) return '—'
   return new Date(iso).toLocaleString('en-GB', {
     day: '2-digit', month: 'short', year: 'numeric',
     hour: '2-digit', minute: '2-digit',
   })
+}
+
+/**
+ * SkinImageCard
+ *
+ * One skin photo. "View photo" fetches the image through the authenticated
+ * backend proxy (session cookie sent with credentials) and opens it as a
+ * local blob URL. The Telegram download URL is never rendered or linked.
+ *
+ * @param {{ leadId, img, index, noteValue, isEditing, isSaving,
+ *           onNoteChange, onMarkReviewed, onSaveNote }} props
+ */
+export function SkinImageCard({
+  leadId, img, index, noteValue, isEditing, isSaving,
+  onNoteChange, onMarkReviewed, onSaveNote,
+}) {
+  const [viewing, setViewing] = useState(false)
+
+  async function handleViewPhoto() {
+    setViewing(true)
+    // Open the tab synchronously, inside the click gesture, so the popup is not
+    // blocked. Point it at the blob once the authenticated download completes.
+    const win = window.open('', '_blank')
+    try {
+      const blob = await fetchSkinImageFile(leadId, img.id)
+      const url = URL.createObjectURL(blob)
+      if (!win) {
+        URL.revokeObjectURL(url)
+        alert('Pop-up blocked. Allow pop-ups for this site to view the photo.')
+        return
+      }
+      win.location.href = url
+      setTimeout(() => URL.revokeObjectURL(url), BLOB_URL_LIFETIME_MS)
+    } catch (err) {
+      if (win) win.close()
+      alert(err && err.message ? err.message : 'Failed to load photo.')
+    } finally {
+      setViewing(false)
+    }
+  }
+
+  return (
+    <div className="rounded border border-rose-100 bg-white p-2 space-y-1.5 text-xs">
+      {/* Thumbnail */}
+      <div className="flex items-center gap-2">
+        <span className="shrink-0 font-medium text-gray-500 w-5">#{index + 1}</span>
+        <button
+          type="button"
+          onClick={handleViewPhoto}
+          disabled={viewing}
+          className="inline-flex items-center gap-1 rounded bg-rose-50 border border-rose-100 px-2 py-1 text-rose-700 hover:bg-rose-100 transition-colors disabled:opacity-50"
+          title="Open full image in new tab"
+        >
+          {viewing ? 'Loading photo…' : '🖼 View photo'}
+        </button>
+      </div>
+
+      {/* Metadata row */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${STATUS_STYLE[img.status] || 'bg-gray-100 text-gray-500'}`}>
+          {img.status}
+        </span>
+        <span className="text-gray-400">{fmtDateTime(img.uploadedAt)}</span>
+      </div>
+
+      {/* Notes */}
+      <textarea
+        rows={2}
+        placeholder="Add internal note…"
+        value={noteValue}
+        onChange={e => onNoteChange(e.target.value)}
+        className="w-full rounded border border-gray-200 px-1.5 py-1 text-[11px] text-gray-700 resize-none outline-none focus:border-rose-300"
+      />
+
+      {/* Actions */}
+      <div className="flex gap-1.5">
+        {img.status !== 'reviewed' && (
+          <button
+            disabled={isSaving}
+            onClick={onMarkReviewed}
+            className="rounded bg-green-100 px-2 py-0.5 text-[10px] font-semibold text-green-700 hover:bg-green-200 disabled:opacity-50 transition-colors"
+          >
+            {isSaving ? 'Saving…' : '✓ Mark reviewed'}
+          </button>
+        )}
+        {isEditing && (
+          <button
+            disabled={isSaving}
+            onClick={onSaveNote}
+            className="rounded bg-blue-100 px-2 py-0.5 text-[10px] font-semibold text-blue-700 hover:bg-blue-200 disabled:opacity-50 transition-colors"
+          >
+            {isSaving ? 'Saving…' : 'Save note'}
+          </button>
+        )}
+      </div>
+    </div>
+  )
 }
 
 /**
@@ -130,72 +229,20 @@ export default function SkinImagesPanel({ leadId, imageUploadStatus, imageUpload
 
       {!loading && !error && images.length > 0 && (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          {images.map((img, idx) => {
-            const isEditing  = editNotes[img.id] !== undefined
-            const noteValue  = isEditing ? editNotes[img.id] : (img.notes || '')
-            const isSaving   = saving[img.id] || false
-
-            return (
-              <div key={img.id} className="rounded border border-rose-100 bg-white p-2 space-y-1.5 text-xs">
-                {/* Thumbnail */}
-                <div className="flex items-center gap-2">
-                  <span className="shrink-0 font-medium text-gray-500 w-5">#{idx + 1}</span>
-                  {img.fileUrl ? (
-                    <a
-                      href={img.fileUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 rounded bg-rose-50 border border-rose-100 px-2 py-1 text-rose-700 hover:bg-rose-100 transition-colors"
-                      title="Open full image in new tab"
-                    >
-                      🖼 View photo
-                    </a>
-                  ) : (
-                    <span className="text-gray-300 italic">URL unavailable (file may have expired)</span>
-                  )}
-                </div>
-
-                {/* Metadata row */}
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${STATUS_STYLE[img.status] || 'bg-gray-100 text-gray-500'}`}>
-                    {img.status}
-                  </span>
-                  <span className="text-gray-400">{fmtDateTime(img.uploadedAt)}</span>
-                </div>
-
-                {/* Notes */}
-                <textarea
-                  rows={2}
-                  placeholder="Add internal note…"
-                  value={noteValue}
-                  onChange={e => setEditNotes(n => ({ ...n, [img.id]: e.target.value }))}
-                  className="w-full rounded border border-gray-200 px-1.5 py-1 text-[11px] text-gray-700 resize-none outline-none focus:border-rose-300"
-                />
-
-                {/* Actions */}
-                <div className="flex gap-1.5">
-                  {img.status !== 'reviewed' && (
-                    <button
-                      disabled={isSaving}
-                      onClick={() => handleMarkReviewed(img)}
-                      className="rounded bg-green-100 px-2 py-0.5 text-[10px] font-semibold text-green-700 hover:bg-green-200 disabled:opacity-50 transition-colors"
-                    >
-                      {isSaving ? 'Saving…' : '✓ Mark reviewed'}
-                    </button>
-                  )}
-                  {isEditing && (
-                    <button
-                      disabled={isSaving}
-                      onClick={() => handleSaveNote(img)}
-                      className="rounded bg-blue-100 px-2 py-0.5 text-[10px] font-semibold text-blue-700 hover:bg-blue-200 disabled:opacity-50 transition-colors"
-                    >
-                      {isSaving ? 'Saving…' : 'Save note'}
-                    </button>
-                  )}
-                </div>
-              </div>
-            )
-          })}
+          {images.map((img, idx) => (
+            <SkinImageCard
+              key={img.id}
+              leadId={leadId}
+              img={img}
+              index={idx}
+              noteValue={editNotes[img.id] !== undefined ? editNotes[img.id] : (img.notes || '')}
+              isEditing={editNotes[img.id] !== undefined}
+              isSaving={saving[img.id] || false}
+              onNoteChange={value => setEditNotes(n => ({ ...n, [img.id]: value }))}
+              onMarkReviewed={() => handleMarkReviewed(img)}
+              onSaveNote={() => handleSaveNote(img)}
+            />
+          ))}
         </div>
       )}
     </div>

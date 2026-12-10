@@ -566,6 +566,31 @@ export async function updateSkinImage(leadId, imageId, payload) {
   )
 }
 
+/**
+ * Fetches a skin photo through the authenticated backend proxy and returns it as a Blob.
+ * Sends the admin session cookie via credentials: 'include' (works same-origin in
+ * production and cross-origin in local dev, since the server allows credentials
+ * for ALLOWED_ORIGINS). The Telegram URL is never involved in the browser.
+ */
+export async function fetchSkinImageFile(leadId, imageId) {
+  const res = await fetch(
+    `${BASE_URL}/api/leads/${encodeURIComponent(leadId)}/skin-images/${encodeURIComponent(imageId)}/file`,
+    { credentials: 'include' }
+  )
+  if (!res.ok) {
+    if (res.status === 401) _dispatchSessionExpired()
+    let message = 'Failed to load photo'
+    try {
+      const data = await res.json()
+      if (data && data.message) message = data.message
+    } catch {
+      // non-JSON error body — keep default message
+    }
+    throw new Error(message)
+  }
+  return res.blob()
+}
+
 // ── Deep Consultation ─────────────────────────────────────────────────────────
 
 export async function fetchDeepConsultation(leadId) {
