@@ -3,71 +3,27 @@
 /**
  * assessmentPaymentService.js
  *
- * Inserts a ₦10,000 Paystack payment gate INTO the existing Telegram
- * diagnosis pipeline. This is NOT a second assessment system — it only
- * delays the existing diagnoseLead(leadId) call (diagnosisEngineService.js)
- * until payment is verified, then calls it unchanged.
- *
- * Call sites that used to call diagnoseLead() directly now call
- * requireAssessmentPayment() instead:
- *   - telegramSessionService.js (ASK_IMAGE / SKIP branch)
- *   - skinImageService.js (5th-photo-upload branch)
- *
- * Reuses the existing generic PaymentTransaction model (type: 'skin_assessment',
- * quoteId left null) — no new payment/session model. Reuses the existing
- * Paystack webhook branch in paystackController.js (metadata.type routing,
- * already in place) and the same reference-based idempotency pattern used by
- * the product-quote flow (handleProductQuotePayment).
- *
- * The ₦10,000 fee is its own standalone transaction — it is never written to
- * Lead.paymentStatus/paidAt/lastPaidAmount (those fields are reserved for
- * product-purchase semantics elsewhere in the CRM); Lead.telegramStage plus
- * the PaymentTransaction row are the only records of this payment.
+ * LEGACY: the ₦10,000 Telegram assessment payment gate has been removed —
+ * diagnosis is now free and runs directly at intake completion. This file only
+ * keeps the Paystack webhook handler so payment links ALREADY sent to leads
+ * (metadata.type === 'skin_assessment') are still verified, recorded and
+ * honored. Delete once no such links can still be outstanding.
  */
 
-const crypto = require('crypto')
 const https = require('https')
 const prisma = require('../lib/prisma')
 const { diagnoseLead } = require('./diagnosisEngineService')
-const { sendTelegramToUser, sendTelegramMessage } = require('./telegramService')
+const { sendTelegramToUser } = require('./telegramService')
 const { logFunnelEvent } = require('./funnelEventService')
 const {
   ASSESSMENT_FEE_NGN,
-  ASSESSMENT_FEE_KOBO,
   ASSESSMENT_PAYMENT_TYPE,
   ASSESSMENT_CURRENCY,
 } = require('../config/assessmentConfig')
 
 const LEAD_BOT_TOKEN = process.env.TELEGRAM_LEAD_BOT_TOKEN
 
-// ── Paystack helpers (same pattern as paystackController.js / productQuoteService.js) ──
-
-function paystackPost(path, body) {
-  return new Promise((resolve, reject) => {
-    const data = JSON.stringify(body)
-    const options = {
-      hostname: 'api.paystack.co',
-      port: 443,
-      path,
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`,
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(data),
-      },
-    }
-    const req = https.request(options, (res) => {
-      let raw = ''
-      res.on('data', chunk => { raw += chunk })
-      res.on('end', () => {
-        try { resolve(JSON.parse(raw)) } catch (e) { reject(e) }
-      })
-    })
-    req.on('error', reject)
-    req.write(data)
-    req.end()
-  })
-}
+// ── Paystack helper ──
 
 function paystackGet(path) {
   return new Promise((resolve, reject) => {
@@ -88,110 +44,6 @@ function paystackGet(path) {
     req.on('error', reject)
     req.end()
   })
-}
-
-// Telegram-sourced leads usually have no email — Paystack's /transaction/initialize
-// requires a non-empty email string. This placeholder is never used for
-// communication (all messaging stays in Telegram); a real lead.email is
-// preferred whenever one exists.
-function resolveEmail(lead, chatId) {
-  return lead.email || `tg${chatId}@micahskin.ng`
-}
-
-// ── Payment gate — replaces the direct diagnoseLead() call at intake completion ──
-
-/**
- * Called at the exact point the existing pipeline used to call diagnoseLead()
- * directly: after the questionnaire + image stage complete. Sends a Paystack
- * link over Telegram and puts the Lead in a payment-pending stage. Preserves
- * all existing Lead/TelegramSession data untouched — no data is duplicated
- * into a new system.
- *
- * @param {string} leadId
- * @param {string} chatId  Telegram chat id (same as lead.telegramChatId)
- */
-async function requireAssessmentPayment(leadId, chatId) {
-  const lead = await prisma.lead.findUnique({ where: { id: leadId } })
-  if (!lead) {
-    console.error(`[AssessmentPayment] lead not found | leadId=${leadId}`)
-    return
-  }
-
-  await prisma.lead.update({
-    where: { id: leadId },
-    data: { telegramStage: 'awaiting_assessment_payment' },
-  })
-
-  if (!process.env.PAYSTACK_SECRET_KEY) {
-    console.error('[AssessmentPayment] PAYSTACK_SECRET_KEY not set — cannot generate payment link')
-    await sendTelegramToUser(
-      chatId,
-      "We're unable to process payments right now. Please contact us and we'll sort this out.",
-      LEAD_BOT_TOKEN
-    ).catch(() => {})
-    return
-  }
-
-  const reference = `msk_assess_${leadId.slice(-8)}_${crypto.randomBytes(4).toString('hex')}`
-  const email = resolveEmail(lead, chatId)
-
-  console.log(`[AssessmentPayment] initializing | leadId=${leadId} reference=${reference} amount=₦${ASSESSMENT_FEE_NGN}`)
-
-  const paystackRes = await paystackPost('/transaction/initialize', {
-    email,
-    amount: ASSESSMENT_FEE_KOBO,
-    reference,
-    currency: ASSESSMENT_CURRENCY,
-    metadata: { leadId, type: ASSESSMENT_PAYMENT_TYPE },
-  }).catch((err) => {
-    console.error(`[AssessmentPayment] Paystack request failed | leadId=${leadId}:`, err.message)
-    return null
-  })
-
-  if (!paystackRes || !paystackRes.status || !paystackRes.data?.authorization_url) {
-    console.error(`[AssessmentPayment] Paystack init failed | leadId=${leadId}`, paystackRes)
-    await sendTelegramToUser(
-      chatId,
-      "We couldn't generate your payment link just now. Please try again shortly, or contact us.",
-      LEAD_BOT_TOKEN
-    ).catch(() => {})
-    await sendTelegramMessage(
-      `⚠️ <b>Assessment payment link failed</b>\n\n` +
-      `<b>Lead:</b> ${lead.fullName}\n` +
-      `<b>Lead ID:</b> ${leadId}\n\n` +
-      `Customer is awaiting the ₦${ASSESSMENT_FEE_NGN.toLocaleString('en-NG')} payment prompt — please follow up manually.`
-    ).catch(() => {})
-    return
-  }
-
-  await prisma.lead.update({
-    where: { id: leadId },
-    data: { paymentLinkLastSentAt: new Date() },
-  })
-
-  const message = [
-    `👉 <b>Unlock your Personalized Skin Assessment</b>`,
-    '',
-    `One-time fee: <b>₦${ASSESSMENT_FEE_NGN.toLocaleString('en-NG')}</b>`,
-    '',
-    'This fee covers your personalized skin assessment only — it is not a product purchase or deposit.',
-    '',
-    `${paystackRes.data.authorization_url}`,
-    '',
-    "Once payment is confirmed, we'll send your personalized diagnosis and recommendations right here.",
-  ].join('\n')
-
-  await sendTelegramToUser(chatId, message, LEAD_BOT_TOKEN).catch((err) =>
-    console.error(`[AssessmentPayment] payment prompt send failed | leadId=${leadId}:`, err.message)
-  )
-
-  logFunnelEvent({
-    eventType: 'assessment_payment_started',
-    leadId,
-    value: ASSESSMENT_FEE_NGN,
-  }).catch(() => {})
-
-  console.log(`[AssessmentPayment] payment_required | leadId=${leadId} reference=${reference}`)
 }
 
 // ── Webhook handler — resumes the existing pipeline after verified payment ──
@@ -300,4 +152,4 @@ async function handleAssessmentPaymentWebhook(event) {
   })
 }
 
-module.exports = { requireAssessmentPayment, handleAssessmentPaymentWebhook }
+module.exports = { handleAssessmentPaymentWebhook }
