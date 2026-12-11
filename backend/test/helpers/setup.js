@@ -13,12 +13,12 @@ const stub = (f, exports) => {
 function setup() {
   process.env.SESSION_SECRET = process.env.SESSION_SECRET || 'test-secret'
   const prisma = createFakePrisma()
-  const sent = { telegram: [], email: [], whatsapp: [] }
-  const behaviour = { telegram: { success: true }, email: { success: true }, whatsapp: { success: true } }
+  const sent = { telegram: [], email: [], whatsapp: [], admin: [] }
+  const behaviour = { telegram: { success: true }, email: { success: true }, whatsapp: { success: true }, admin: { success: true } }
   stub('lib/prisma.js', prisma)
   stub('services/telegramService.js', {
     sendTelegramToUser: async (chatId, text) => { sent.telegram.push({ chatId, text }); return behaviour.telegram },
-    sendTelegramMessage: async () => ({}),
+    sendTelegramMessage: async (text, chatId) => { sent.admin.push({ text, chatId }); return behaviour.admin },
   })
   stub('services/emailService.js', { sendEmail: async (a) => { sent.email.push(a); return behaviour.email } })
   stub('services/whatsappService.js', { sendWhatsAppText: async (a) => { sent.whatsapp.push(a); return behaviour.whatsapp } })

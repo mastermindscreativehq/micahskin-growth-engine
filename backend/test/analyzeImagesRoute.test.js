@@ -30,12 +30,14 @@ const row = (id) => env.prisma.skinAssessment.rows.find((r) => r.id === id)
 const post = (path, body = {}) => fetch(base + path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-test-auth': '1' }, body: JSON.stringify(body) })
 
 // A pending_review assessment (no photos yet) that carries a product suggestion, then a photo is uploaded.
-async function seed(leadId) {
+async function seed(leadId, { legacyProducts = false } = {}) {
   env.prisma.lead.rows.push({ id: leadId, fullName: 'Lead ' + leadId, message: 'dry skin', telegramChatId: '9', telegramSkinType: 'dry', imageUploadStatus: 'skipped', imageUploadCount: 0 })
   const a = (await assess.createFromLeadIntake(leadId)).assessment
-  const r = row(a.id)
-  r.productMatches = [{ productName: 'Foo cream', brand: 'B' }]
-  r.customerText += '\n\nCATALOGUE SUGGESTIONS (cosmetic)\n- Foo cream\n\nTO IMPROVE THIS ASSESSMENT, PLEASE TELL US\n- x'
+  if (legacyProducts) { // a pre-separation row that still carries product text: escalation must strip it
+    const r = row(a.id)
+    r.productMatches = [{ productName: 'Foo cream', brand: 'B' }]
+    r.customerText += '\n\nCATALOGUE SUGGESTIONS (cosmetic)\n- Foo cream\n\nTO IMPROVE THIS ASSESSMENT, PLEASE TELL US\n- x'
+  }
   await env.prisma.leadSkinImage.create({ data: { leadId, telegramFileId: 'f' + leadId, telegramFileUniqueId: 'u' + leadId, status: 'uploaded' } })
   return a.id
 }
@@ -53,7 +55,7 @@ before(async () => {
 after(() => { server.close(); delete process.env.SKIN_VISION_ENABLED })
 
 test('route: photo risk flags escalate a pending assessment and strip products', async () => {
-  const id = await seed('b1a')
+  const id = await seed('b1a', { legacyProducts: true })
   answer = FLAGGED
   const res = await post(`/api/admin/skin/assessments/${id}/analyze-images`)
   assert.equal(res.status, 200)
@@ -94,7 +96,7 @@ test('route: no risk flags keeps normal review behaviour', async () => {
   const a = row(id)
   assert.equal(a.status, 'pending_review')
   assert.equal(a.escalationRequired, false)
-  assert.equal(a.productMatches.length, 1)
-  assert.match(a.customerText, /CATALOGUE SUGGESTIONS/)
+  assert.deepEqual(a.productMatches, [])
+  assert.ok(!/CATALOGUE SUGGESTIONS/.test(a.customerText))
   assert.equal(a.report.aiObservedFeatures.length, 1)
 })

@@ -1109,7 +1109,7 @@ export const addLeadSkinConcern = (leadId, slug, primary = false) => protectedFe
 export const setLeadPrimaryConcern = (leadId, slug) => protectedFetch(`${SKIN}/leads/${encodeURIComponent(leadId)}/concerns/primary`, jsonOpts('PUT', { slug }))
 export const removeLeadSkinConcern = (leadId, slug) => protectedFetch(`${SKIN}/leads/${encodeURIComponent(leadId)}/concerns/${encodeURIComponent(slug)}`, { method: 'DELETE' })
 
-export const fetchSkinAssessments = (status) => protectedFetch(`${SKIN}/assessments${buildQuery({ status })}`)
+export const fetchSkinAssessments = (status, leadId) => protectedFetch(`${SKIN}/assessments${buildQuery({ status, leadId })}`)
 export const fetchSkinAssessment = (id) => protectedFetch(`${SKIN}/assessments/${encodeURIComponent(id)}`)
 export const editSkinAssessment = (id, body) => protectedFetch(`${SKIN}/assessments/${encodeURIComponent(id)}`, jsonOpts('PATCH', body))
 export const skinAssessmentAction = (id, action, body) => protectedFetch(`${SKIN}/assessments/${encodeURIComponent(id)}/${action}`, jsonOpts('POST', body))

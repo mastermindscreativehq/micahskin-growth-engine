@@ -22,11 +22,13 @@ const PERMISSIONS = {
   'users:manage': ['super_admin'],
   'skin:view': ALL,
   'skin:edit': ALL, // report text, internal notes, concerns
-  'skin:approve': ALL,
+  'skin:edit_assessment': ['super_admin'], // diagnosis text: Super Admin only
+  'skin:approve': ['super_admin'], // approval of the final edited version: Super Admin only
   'skin:reject': ALL,
   'skin:escalate': ALL,
   'skin:request_info': ALL,
   'skin:clear_escalation': ['super_admin', 'clinical_reviewer'],
+  'skin:clinical_notes': ['super_admin', 'clinical_reviewer'], // clinical review notes + escalation alert retry
   'skin:send': ['super_admin', 'skincare_admin'],
   'skin:analyze_images': ALL,
   'skin:analytics': ['super_admin', 'skincare_admin'],

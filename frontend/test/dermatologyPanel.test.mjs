@@ -92,9 +92,12 @@ test('the public taxonomy call needs no credentials; intake form submits multi-c
 
 // ── Review drawer: role gating and the critical interactions ─────────────────
 
-const ALL = ['skin:view', 'skin:edit', 'skin:approve', 'skin:reject', 'skin:escalate', 'skin:request_info', 'skin:clear_escalation', 'skin:send', 'skin:analyze_images']
-const SKINCARE = ALL.filter((p) => p !== 'skin:clear_escalation')
-const CLINICAL = ALL.filter((p) => p !== 'skin:send')
+const ALL = ['skin:view', 'skin:edit', 'skin:edit_assessment', 'skin:approve', 'skin:reject', 'skin:escalate', 'skin:request_info', 'skin:clear_escalation', 'skin:clinical_notes', 'skin:send', 'skin:analyze_images']
+// Mirrors backend PERMISSIONS: edit_assessment + approve are Super Admin only.
+const NOT_SUPER = ['skin:edit_assessment', 'skin:approve']
+const SUPER = ALL
+const SKINCARE = ALL.filter((p) => p !== 'skin:clear_escalation' && p !== 'skin:clinical_notes' && !NOT_SUPER.includes(p))
+const CLINICAL = ALL.filter((p) => p !== 'skin:send' && !NOT_SUPER.includes(p))
 const assessment = (o = {}) => ({
   id: 'a1', leadId: 'l1', status: 'pending_review', version: 2, channel: 'telegram', escalationRequired: false, safetyFlags: [],
   customerText: 'report', adminNotes: '', productMatches: [], report: { uncertainty: [], missingInfo: [] },
@@ -115,7 +118,10 @@ const view = (a, permissions, extra) => render(React.createElement(panel.ReviewD
 test('availableActions: the lifecycle buttons per status and role', () => {
   const A = panel.availableActions
   const pend = assessment()
-  assert.deepEqual(Object.entries(A(pend, SKINCARE)).filter(([, v]) => v).map(([k]) => k).sort(), ['analyzeImages', 'approve', 'edit', 'escalate', 'reject', 'requestInfo'])
+  assert.deepEqual(Object.entries(A(pend, SUPER)).filter(([, v]) => v).map(([k]) => k).sort(), ['analyzeImages', 'approve', 'clinicalNote', 'edit', 'escalate', 'notify', 'reject', 'requestInfo'])
+  assert.deepEqual(Object.entries(A(pend, SKINCARE)).filter(([, v]) => v).map(([k]) => k).sort(), ['analyzeImages', 'escalate', 'reject', 'requestInfo'], 'skincare admin cannot edit or approve')
+  assert.equal(A(pend, CLINICAL).approve, false)
+  assert.equal(A(pend, CLINICAL).edit, false)
   assert.equal(A(pend, SKINCARE).send, false)
   assert.equal(A(assessment({ status: 'approved' }), SKINCARE).send, true)
   assert.equal(A(assessment({ status: 'approved' }), CLINICAL).send, false)
@@ -125,16 +131,20 @@ test('availableActions: the lifecycle buttons per status and role', () => {
   assert.equal(A(esc, SKINCARE).returnToReview, false, 'skincare admin cannot clear an escalation')
   assert.equal(A(esc, CLINICAL).returnToReview, true)
   assert.equal(A(esc, CLINICAL).approve, false, 'escalated cases are never approved directly')
+  assert.equal(A(esc, SUPER).approve, false)
   assert.equal(A(assessment({ escalationRequired: true }), SKINCARE).approve, false, 'flagged cases need clinical clearance')
-  assert.equal(A(assessment({ escalationRequired: true }), CLINICAL).approve, true)
+  assert.equal(A(assessment({ escalationRequired: true }), CLINICAL).approve, false, 'clinical reviewer clears, the Super Admin approves')
+  assert.equal(A(assessment({ escalationRequired: true }), SUPER).approve, true)
   for (const done of ['sent', 'rejected']) assert.ok(Object.values(A(assessment({ status: done }), ALL)).every((v) => !v), done)
   assert.ok(Object.values(A(pend, [])).every((v) => !v), 'no permissions, no actions')
 })
 
 test('drawer renders only the controls the role may use, plus supplements, photo flags and named actors', () => {
   const sup = assessment({ report: { uncertainty: [], missingInfo: [], supplements: [{ source: 'consultation', at: '2025-01-02T00:00:00Z', newConcerns: ['acne'], addedFlags: [], observations: [] }], aiObservedFeatures: [{ area: 'cheek', description: 'Dry patches' }] } })
-  const skincare = view(sup, SKINCARE)
-  assert.ok(skincare.includes('Approve (admin review)') && skincare.includes('Escalate for clinical review') && skincare.includes('Send information request') && skincare.includes('Analyse photos with AI'))
+  const skincare = view(sup, SUPER)
+  assert.ok(skincare.includes('Approve Diagnosis') && skincare.includes('Save changes') && skincare.includes('Reject Diagnosis') && skincare.includes('Escalate for clinical review') && skincare.includes('Request More Information') && skincare.includes('Analyse photos with AI'))
+  const noApprove = view(sup, SKINCARE)
+  assert.ok(!noApprove.includes('Approve Diagnosis') && !noApprove.includes('Save changes') && noApprove.includes('Only the Super Admin can edit and approve'))
   assert.ok(!skincare.includes('Send approved report'))
   assert.ok(skincare.includes('New information since this report was written') && skincare.includes('acne'))
   assert.ok(skincare.includes('Photo risk flags: non healing sore') && skincare.includes('Dry patches'))
@@ -150,10 +160,10 @@ test('drawer renders only the controls the role may use, plus supplements, photo
   assert.ok(forSkincare.includes('Only a Clinical Reviewer or Super Admin can clear this escalation') && !forSkincare.includes('Clear escalation'))
   assert.ok(forSkincare.includes('Reject'))
   const forClinical = view(esc, CLINICAL)
-  assert.ok(forClinical.includes('Clear escalation → review') && !forClinical.includes('Approve (admin review)'))
+  assert.ok(forClinical.includes('Clear escalation → review') && !forClinical.includes('Approve Diagnosis'))
 
   const readOnly = view(sup, ['skin:view'])
-  assert.ok(readOnly.includes('read only for your role') && !readOnly.includes('Save draft') && !readOnly.includes('Approve (admin review)'))
+  assert.ok(readOnly.includes('read only for your role') && !readOnly.includes('Save changes') && !readOnly.includes('Approve Diagnosis'))
 })
 
 test('login sends email only when given; admin-user and analyze calls hit the right endpoints', async () => {
@@ -211,7 +221,8 @@ test('lead census view separates customer text, AI, reconciliation provenance an
     approvedProducts: [{ name: 'Gentle Cleanser', brand: 'B' }], timeline: [{ at: '2024-01-01', type: 'lead', text: 'Lead entered the CRM' }],
   }
   const html = render(React.createElement(panel.LeadCensusView, { d, taxonomy: null }))
-  for (const t of ['original text, unchanged', 'my face breaks out', 'reconciled from lead.skinConcern', 'AI suggested (unverified)', 'not a diagnosis', 'Gentle Cleanser', 'Timeline']) assert.ok(html.includes(t), t)
+  for (const t of ['original text, unchanged', 'my face breaks out', 'reconciled from lead.skinConcern', 'AI suggested (unverified)', 'not a diagnosis', 'Timeline']) assert.ok(html.includes(t), t)
+  assert.ok(!html.includes('Gentle Cleanser'), 'the dermatology view shows no products')
 })
 
 test('census api client forwards filters and uses the right endpoints', async () => {
@@ -224,4 +235,13 @@ test('census api client forwards filters and uses the right endpoints', async ()
   assert.match(calls[2].url, /\/skin\/census\/reconcile$/)
   assert.equal(calls[2].opts.method, 'POST')
   assert.equal(JSON.parse(calls[2].opts.body).apply, false)
+})
+
+test('clinical reviewer sees the clinical controls on an escalated case and no approve/send/edit controls; no product section anywhere', () => {
+  const esc = assessment({ status: 'escalated', escalationRequired: true, safetyFlags: ['non_healing_sore'],
+    events: [{ id: 'e9', createdAt: '2025-01-01T00:00:00Z', action: 'escalated', fromStatus: 'pending_review', toStatus: 'escalated', version: 2, actor: 'system', meta: { reason: 'Sore not healing for months' } }] })
+  const html = view(esc, CLINICAL)
+  for (const t of ['Add clinical note', 'Clear escalation → review', 'Escalate further', 'Sore not healing for months', 'does not approve or send anything']) assert.ok(html.includes(t), t)
+  for (const t of ['Approve Diagnosis', 'Send approved report', 'Save changes', 'Product matches']) assert.ok(!html.includes(t), t)
+  assert.ok(view(assessment(), SUPER).includes('Approve Diagnosis') && !view(assessment(), SUPER).includes('Product matches'))
 })

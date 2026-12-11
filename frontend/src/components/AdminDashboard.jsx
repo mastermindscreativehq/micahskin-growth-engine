@@ -39,7 +39,7 @@ import OutreachQueuePanel from './OutreachQueuePanel.jsx'
 import ContentIntelligencePanel from './ContentIntelligencePanel.jsx'
 import MarketSignalsPanel from './MarketSignalsPanel.jsx'
 import BundlesPanel from './BundlesPanel.jsx'
-import { SkinReviewQueue } from './DermatologyPanel.jsx'
+import { SkinReviewQueue, DiagnosisReviewPanel } from './DermatologyPanel.jsx'
 import AdminUsersPanel from './AdminUsersPanel.jsx'
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -337,7 +337,9 @@ function RecentList({ title, items, type }) {
 // ── Leads Tab ────────────────────────────────────────────────────────────────
 
 function LeadsTab() {
-  const [search, setSearch] = useState('')
+  // /admin?lead=<id> (Telegram review alert link) opens that lead directly
+  const linkedLead = new URLSearchParams(window.location.search).get('lead') || ''
+  const [search, setSearch] = useState(linkedLead)
   const [statusFilter, setStatusFilter] = useState('')
   const [sourceFilter, setSourceFilter] = useState('')
   const [sourceTypeFilter, setSourceTypeFilter] = useState('')
@@ -350,7 +352,7 @@ function LeadsTab() {
   const [loading, setLoading] = useState(true)
   const [updatingId, setUpdatingId] = useState(null)
   const [sendingId, setSendingId] = useState(null)
-  const [expandedId, setExpandedId] = useState(null)
+  const [expandedId, setExpandedId] = useState(linkedLead || null)
 
   const load = useCallback(() => {
     setLoading(true)
@@ -777,31 +779,41 @@ function LeadsTab() {
                           />
                         )}
 
+                        {/* Diagnosis Review — Super Admin edit / approve (backend-enforced) */}
+                        <DiagnosisReviewPanel lead={lead} />
+
                         {/* Diagnosis Panel */}
                         {lead.diagnosis && (
-                          <div className="rounded-lg border border-emerald-100 bg-emerald-50/50 px-3 py-2.5 space-y-2">
+                          <div className="rounded-lg border border-dashed border-gray-300 bg-gray-50 px-3 py-2.5 space-y-2" data-testid="legacy-diagnosis-record">
                             {/* Header */}
                             <div className="flex flex-wrap items-center gap-2 text-xs">
-                              <span className="font-semibold text-emerald-700 uppercase tracking-wide">Skin Diagnosis</span>
+                              <span className="font-semibold text-gray-600 uppercase tracking-wide">Legacy auto-diagnosis record</span>
                               {lead.diagnosisGeneratedAt && (
                                 <span className="text-emerald-500">{fmtDateTime(lead.diagnosisGeneratedAt)}</span>
                               )}
                               {/* Auto follow-up send status badges */}
                               <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${lead.diagnosisSent ? 'bg-green-100 text-green-700' : 'bg-amber-100 text-amber-700'}`}>
-                                {lead.diagnosisSent ? `✓ Diagnosis sent${lead.diagnosisSentAt ? ` ${fmtDateTime(lead.diagnosisSentAt)}` : ''}` : 'Diagnosis pending'}
+                                {lead.diagnosisSent ? `✓ Assessment sent${lead.diagnosisSentAt ? ` ${fmtDateTime(lead.diagnosisSentAt)}` : ''}` : (lead.diagnosisStatus === 'pending_review' ? 'Assessment awaiting approval' : 'Assessment not sent')}
                               </span>
                               {lead.checkInSent !== undefined && (
                                 <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${lead.checkInSent ? 'bg-green-100 text-green-700' : lead.checkInSendAfter ? 'bg-amber-100 text-amber-700' : 'bg-gray-100 text-gray-400'}`}>
                                   {lead.checkInSent ? `✓ Check-in sent${lead.checkInSentAt ? ` ${fmtDateTime(lead.checkInSentAt)}` : ''}` : 'Check-in pending'}
                                 </span>
                               )}
-                              {lead.productRecoSent !== undefined && (
-                                <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${lead.productRecoSent ? 'bg-green-100 text-green-700' : lead.productRecoSendAfter ? 'bg-amber-100 text-amber-700' : 'bg-gray-100 text-gray-400'}`}>
-                                  {lead.productRecoSent ? `✓ Products sent${lead.productRecoSentAt ? ` ${fmtDateTime(lead.productRecoSentAt)}` : ''}` : 'Products pending'}
+                              {(lead.productRecoStatus === 'sent' || lead.productQuoteSentAt) && (
+                                <span className="rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide bg-green-100 text-green-700">
+                                  {lead.productQuoteSentAt ? `✓ Quote sent ${fmtDateTime(lead.productQuoteSentAt)}` : `✓ Products sent${lead.productRecoSentAt ? ` ${fmtDateTime(lead.productRecoSentAt)}` : ''}`}
                                 </span>
                               )}
                             </div>
 
+                            <p className="text-[11px] text-gray-500" role="note">
+                              Old automatic engine output, kept for reference only. It is <strong>not</strong> the dermatology assessment and is never sent to customers.
+                              The reviewed assessment is in <strong>Diagnosis Review</strong> above; product offers are admin-approved quotes in the <strong>Product Intelligence</strong> panel below.
+                            </p>
+                            <details className="text-xs">
+                              <summary className="cursor-pointer font-semibold text-gray-600">Show legacy draft (assessment text, routine, product list)</summary>
+                              <div className="mt-2 space-y-2">
                             {/* Diagnosis text */}
                             <p className="text-xs text-emerald-900 leading-relaxed">
                               <span className="font-semibold">Assessment: </span>
@@ -858,8 +870,11 @@ function LeadsTab() {
                               </div>
                             )}
 
+                              </div>
+                            </details>
+
                             {/* Auto follow-up schedule */}
-                            {(lead.diagnosisSendAfter || lead.checkInSendAfter || lead.productRecoSendAfter) && (
+                            {(lead.diagnosisSendAfter || lead.checkInSendAfter) && (
                               <div className="flex flex-wrap gap-3 text-xs border-t border-emerald-100 pt-1.5 text-gray-500">
                                 <span className="font-medium text-emerald-600">Auto-send schedule:</span>
                                 {lead.diagnosisSendAfter && (
@@ -870,11 +885,6 @@ function LeadsTab() {
                                 {lead.checkInSendAfter && (
                                   <span className={lead.checkInSent ? 'line-through text-gray-400' : 'text-emerald-700'}>
                                     Check-in → {fmtDateTime(lead.checkInSendAfter)}
-                                  </span>
-                                )}
-                                {lead.productRecoSendAfter && (
-                                  <span className={lead.productRecoSent ? 'line-through text-gray-400' : 'text-emerald-700'}>
-                                    Products → {fmtDateTime(lead.productRecoSendAfter)}
                                   </span>
                                 )}
                               </div>
@@ -946,14 +956,6 @@ function LeadsTab() {
                                 </div>
                               )}
                             </div>
-
-                            {/* Recommended products */}
-                            {lead.recommendedProductsText && (
-                              <div className="text-xs border-t border-indigo-100 pt-1.5">
-                                <p className="font-semibold text-indigo-700 mb-0.5">Recommended Products</p>
-                                <p className="text-gray-700 leading-relaxed">{lead.recommendedProductsText}</p>
-                              </div>
-                            )}
 
                             {/* Recommended reply draft */}
                             {lead.recommendedReply && (
@@ -3868,7 +3870,7 @@ function ProductsTab() {
 const TABS = [
   { id: 'outreach',  label: 'Outreach Queue' },
   { id: 'command',   label: 'Command Center' },
-  { id: 'skinreview', label: 'Skin Reviews' },
+  { id: 'skinreview', label: 'Skin Reviews', clinical: true },
   { id: 'overview',  label: 'Overview' },
   { id: 'leads',     label: 'Leads' },
   { id: 'academy',   label: 'Academy' },
@@ -3881,8 +3883,14 @@ const TABS = [
 ]
 
 export default function AdminDashboard({ onBack, onLogout, role }) {
-  const [activeTab, setActiveTab] = useState('outreach')
-  const tabs = TABS.filter((t) => !t.superOnly || role === 'super_admin')
+  // A Clinical Reviewer only has the review queue: every other tab calls CRM routes the backend refuses them.
+  const clinical = role === 'clinical_reviewer'
+  const [activeTab, setActiveTab] = useState(() => {
+    const q = new URLSearchParams(window.location.search)
+    if (clinical || q.get('assessment')) return 'skinreview'
+    return q.get('lead') ? 'leads' : 'outreach'
+  })
+  const tabs = TABS.filter((t) => (!t.superOnly || role === 'super_admin') && (!clinical || t.clinical))
 
   return (
     <div className="min-h-screen bg-gray-50">
@@ -3933,7 +3941,7 @@ export default function AdminDashboard({ onBack, onLogout, role }) {
       <main className="mx-auto max-w-6xl px-3 sm:px-4 py-5 sm:py-8">
         {activeTab === 'outreach'  && <OutreachQueuePanel />}
         {activeTab === 'command'   && <CommandCenterPanel />}
-        {activeTab === 'skinreview' && <SkinReviewQueue />}
+        {activeTab === 'skinreview' && <SkinReviewQueue defaultStatus={clinical ? 'escalated' : 'pending_review'} />}
         {activeTab === 'admins' && role === 'super_admin' && <AdminUsersPanel />}
         {activeTab === 'overview'  && <OverviewTab />}
         {activeTab === 'leads'     && <LeadsTab />}

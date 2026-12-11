@@ -258,10 +258,6 @@ export function LeadCensusView({ d, taxonomy, onChanged }) {
         {!d.assessments.length && <p className="text-gray-400">No assessment yet.</p>}
       </div>
       <div>
-        <h5 className="font-semibold">Products from approved assessments</h5>
-        {d.approvedProducts.length ? <ul>{d.approvedProducts.map((p, i) => <li key={i}>{p.name}{p.brand ? ` (${p.brand})` : ''}</li>)}</ul> : <p className="text-gray-400">None.</p>}
-      </div>
-      <div>
         <h5 className="font-semibold">Timeline</h5>
         <ul className="space-y-0.5">
           {d.timeline.map((t, i) => (
@@ -445,13 +441,15 @@ const OPEN = ['pending_review', 'needs_information', 'escalated', 'approved']
 export function availableActions(a, perms = []) {
   const has = (p) => perms.includes(p)
   return {
-    edit: OPEN.includes(a.status) && has('skin:edit'),
+    edit: OPEN.includes(a.status) && has('skin:edit_assessment'),
     approve: a.status === 'pending_review' && has('skin:approve') && (!a.escalationRequired || has('skin:clear_escalation')),
     reject: OPEN.includes(a.status) && has('skin:reject'),
-    escalate: ['pending_review', 'needs_information', 'approved'].includes(a.status) && has('skin:escalate'),
+    escalate: ['pending_review', 'needs_information', 'approved', 'escalated'].includes(a.status) && has('skin:escalate'),
+    clinicalNote: OPEN.includes(a.status) && has('skin:clinical_notes'),
     returnToReview: (a.status === 'needs_information' && has('skin:edit')) || (a.status === 'escalated' && has('skin:clear_escalation')),
     requestInfo: ['pending_review', 'needs_information'].includes(a.status) && has('skin:request_info'),
     send: a.status === 'approved' && has('skin:send'),
+    notify: ['pending_review', 'escalated'].includes(a.status) && has('skin:clinical_notes'),
     analyzeImages: OPEN.includes(a.status) && has('skin:analyze_images'),
   }
 }
@@ -500,6 +498,8 @@ export function ReviewDrawerView({
   const btn = 'rounded border px-3 py-1.5 text-xs font-medium disabled:opacity-40'
   const flagged = (d.images || []).flatMap((i) => (i.analysis?.riskFlags || []))
   const supplements = Array.isArray(r.supplements) ? r.supplements : []
+  const escReason = [...(a.events || [])].reverse().find((e) => ['escalated', 'escalated_further'].includes(e.action) && e.meta?.reason)?.meta?.reason || (r.escalation?.messages || [])[0] || ''
+  const [clinNote, setClinNote] = useState('')
 
   return (
     <div className="space-y-4 rounded-lg border border-gray-300 bg-white p-4 text-sm" data-testid="review-drawer">
@@ -508,7 +508,7 @@ export function ReviewDrawerView({
           <h3 className="text-base font-bold">{d.lead?.fullName} <StatusBadge status={a.status} /></h3>
           <p className="text-xs text-gray-400">Version {a.version} · channel {a.channel}</p>
         </div>
-        <button className="text-xs text-gray-500 underline" onClick={onClose}>Close</button>
+        {onClose && <button className="text-xs text-gray-500 underline" onClick={onClose}>Close</button>}
       </div>
 
       <p className="rounded bg-amber-50 p-2 text-xs text-amber-900">
@@ -517,7 +517,9 @@ export function ReviewDrawerView({
       {(a.escalationRequired || a.status === 'escalated') && (
         <div className="rounded bg-red-50 p-2 text-xs text-red-800" role="alert">
           <strong>Requires clinical review — escalated.</strong> Possible warning signs: {(a.safetyFlags || []).map(label).join(', ')}. No product recommendations are attached; do not convert this case into a sales message.
+          {escReason && <span> <strong>Reason:</strong> {escReason}.</span>}
           {!can.returnToReview && a.status === 'escalated' && <span> Only a Clinical Reviewer or Super Admin can clear this escalation.</span>}
+          {can.returnToReview && a.status === 'escalated' && <span> Clearing needs a documented reason and returns the case to Super Admin approval — it does not approve or send anything.</span>}
         </div>
       )}
       {supplements.length > 0 && (
@@ -587,16 +589,6 @@ export function ReviewDrawerView({
         {r.missingInfo?.length > 0 && <p className="mt-1 text-xs"><strong>Missing information:</strong> {r.missingInfo.map(label).join(', ')}</p>}
       </details>
 
-      <details>
-        <summary className="cursor-pointer font-semibold">Product matches ({(a.productMatches || []).length})</summary>
-        {(a.productMatches || []).map((p) => (
-          <div key={p.productId} className="mt-1 text-xs"><strong>{p.productName}</strong> ({p.brand}) — {p.keyIngredients.join(', ')}. For: {p.matchedConcerns.join(', ')}. Precautions: {p.precautions.join('; ')}</div>
-        ))}
-        {!(a.productMatches || []).length && <p className="text-xs text-gray-500">{r.productNote || 'No recommendation.'}</p>}
-        {(r.excludedProducts || []).length > 0 && (
-          <p className="mt-1 text-xs text-gray-400">Excluded: {r.excludedProducts.map((x) => `${x.productName} (${x.reasons.join(', ')})`).join('; ')}</p>
-        )}
-      </details>
 
       <div>
         <label className="font-semibold" htmlFor="cust-text">Customer-facing report {can.edit ? '(editable)' : '(read only for your role)'}</label>
@@ -604,7 +596,8 @@ export function ReviewDrawerView({
         <label className="mt-2 block font-semibold" htmlFor="admin-notes">Internal notes (never sent to the customer)</label>
         <textarea id="admin-notes" className="form-input mt-1 h-16 text-xs" value={notes} disabled={!can.edit} onChange={(e) => setNotes(e.target.value)} />
         {a.status === 'approved' && dirty && <p className="text-xs text-amber-700">Saving changes re-opens this report for review; the approval will be cleared.</p>}
-        {can.edit && <button className={`${btn} mt-2`} disabled={busy || !dirty} onClick={onSave}>Save draft</button>}
+        {can.edit && <button className={`${btn} mt-2`} disabled={busy || !dirty} onClick={onSave}>Save changes</button>}
+        {!can.edit && ['pending_review', 'escalated', 'approved'].includes(a.status) && <p className="mt-1 text-xs text-gray-500">Only the Super Admin can edit and approve the diagnosis.</p>}
       </div>
 
       <div className="space-y-2 border-t border-gray-100 pt-3">
@@ -612,18 +605,29 @@ export function ReviewDrawerView({
           <input className="form-input text-xs" placeholder="Reason / note (required to clear an escalation; used for reject & escalate)" value={reason} onChange={(e) => setReason(e.target.value)} />
         )}
         <div className="flex flex-wrap gap-2">
-          {can.approve && <button className={`${btn} border-green-600 text-green-700`} disabled={busy || dirty} onClick={() => onAction('approve')}>Approve (admin review)</button>}
-          {can.reject && <button className={`${btn} border-gray-400`} disabled={busy} onClick={() => onAction('reject', { reason })}>Reject</button>}
-          {can.escalate && <button className={`${btn} border-red-500 text-red-700`} disabled={busy} onClick={() => onAction('escalate', { reason })}>Escalate for clinical review</button>}
+          {can.approve && <button className={`${btn} border-green-600 text-green-700`} disabled={busy || dirty} onClick={() => onAction('approve')}>Approve Diagnosis</button>}
+          {can.reject && <button className={`${btn} border-gray-400`} disabled={busy} onClick={() => onAction('reject', { reason })}>Reject Diagnosis</button>}
+          {can.escalate && <button className={`${btn} border-red-500 text-red-700`} disabled={busy} onClick={() => onAction('escalate', { reason })}>{a.status === 'escalated' ? 'Escalate further (reason required)' : 'Escalate for clinical review'}</button>}
           {can.returnToReview && <button className={`${btn} border-amber-500 text-amber-800`} disabled={busy} onClick={() => onAction('return-to-review', { note: reason })}>{a.status === 'escalated' ? 'Clear escalation → review' : 'Return to review'}</button>}
         </div>
+
+        {can.notify && (a.deliveries || []).filter((x) => x.kind === 'review_notification').at(-1)?.status === 'failed' && (
+          <p className="text-xs text-amber-800">The Telegram review alert failed (the review is still here). <button className="underline" disabled={busy} onClick={() => onAction('notify-review')}>Resend alert</button></p>
+        )}
+
+        {can.clinicalNote && (
+          <div className="space-y-1">
+            <textarea className="form-input h-16 text-xs" aria-label="Clinical review note" placeholder="Internal clinical review note (attributed, never shown to the customer)" value={clinNote} onChange={(e) => setClinNote(e.target.value)} />
+            <button className={`${btn} border-purple-500 text-purple-700`} disabled={busy || !clinNote.trim()} onClick={() => onAction('clinical-note', { note: clinNote }, () => setClinNote(''))}>Add clinical note</button>
+          </div>
+        )}
 
         {can.requestInfo && (
           <div className="space-y-1">
             <textarea className="form-input h-16 text-xs" placeholder="Write the information request to send (only this message is sent — never the assessment)" value={message} onChange={(e) => setMessage(e.target.value)} />
             <button className={`${btn} border-blue-500 text-blue-700`} disabled={busy || !message.trim()}
               onClick={() => { if (confirm('Send this information request to the customer now?')) onAction('request-info', { message, channel: channel || undefined }, () => setMessage('')) }}>
-              Send information request
+              Request More Information
             </button>
           </div>
         )}
@@ -645,7 +649,7 @@ export function ReviewDrawerView({
       <details>
         <summary className="cursor-pointer font-semibold">History & delivery</summary>
         <ul className="mt-1 space-y-0.5 text-xs text-gray-600">
-          {a.events.map((e) => <li key={e.id}>{new Date(e.createdAt).toLocaleString()} — {label(e.action)}{e.toStatus && e.toStatus !== e.fromStatus ? ` → ${label(e.toStatus)}` : ''} (v{e.version}, {actorLabel(e.actor, names)})</li>)}
+          {a.events.map((e) => <li key={e.id}>{new Date(e.createdAt).toLocaleString()} — {label(e.action)}{e.toStatus && e.toStatus !== e.fromStatus ? ` → ${label(e.toStatus)}` : ''} (v{e.version}, {actorLabel(e.actor, names)}){(e.meta?.note || e.meta?.reason) ? <span className="block pl-3 italic text-gray-500">“{e.meta.note || e.meta.reason}”</span> : null}</li>)}
           {a.deliveries.map((x) => <li key={x.id}>{label(x.kind)} via {x.channel}: {x.status} (v{x.version}, {actorLabel(x.sentBy, names)}){x.error ? ` — ${x.error}` : ''}</li>)}
         </ul>
       </details>
@@ -653,7 +657,7 @@ export function ReviewDrawerView({
   )
 }
 
-function ReviewDrawer({ id, taxonomy, permissions, onClose, onChanged }) {
+export function ReviewDrawer({ id, taxonomy, permissions, onClose, onChanged }) {
   const [d, setD] = useState(null)
   const [text, setText] = useState('')
   const [notes, setNotes] = useState('')
@@ -687,10 +691,43 @@ function ReviewDrawer({ id, taxonomy, permissions, onClose, onChanged }) {
   )
 }
 
-export function SkinReviewQueue() {
+/**
+ * Diagnosis Review section of the CRM lead detail: the lead's open assessment (or latest one) with the full review controls.
+ * Reuses the existing review drawer, so every rule (versioned edits, escalation gate, Super Admin approval) is the backend's.
+ */
+export function DiagnosisReviewPanel({ lead }) {
   const permissions = useMyPermissions()
   const [taxonomy, setTaxonomy] = useState([])
-  const [status, setStatus] = useState('pending_review')
+  const [items, setItems] = useState(null)
+  const load = useCallback(() => { fetchSkinAssessments(undefined, lead.id).then((r) => setItems(r.data || [])).catch(() => setItems([])) }, [lead.id])
+  useEffect(load, [load])
+  useEffect(() => { fetchSkinConcernTaxonomy().then((r) => setTaxonomy(r.data || [])).catch(() => {}) }, [])
+  if (!items || !items.length) return null
+  const current = items.find((x) => OPEN.includes(x.status)) || items[0]
+  const awaiting = ['pending_review', 'escalated'].includes(current.status)
+  return (
+    <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50/40 p-3" data-testid="diagnosis-review">
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <span className="font-semibold uppercase tracking-wide text-amber-800">Diagnosis Review</span>
+        <StatusBadge status={current.status} />
+        {awaiting && <span className="text-amber-700">Awaiting Super Admin approval — nothing has been sent to the customer.</span>}
+      </div>
+      <p className="text-xs text-gray-600">
+        Scheduled delivery: {lead.diagnosisSendAfter ? new Date(lead.diagnosisSendAfter).toLocaleString() : 'not scheduled'}.
+        {' '}Once approved at the current version, the report is sent automatically when due (Telegram, not escalation-flagged); you can also send it yourself.
+        {lead.diagnosisSent ? ' Already delivered.' : ''}
+      </p>
+      <ReviewDrawer key={current.id} id={current.id} taxonomy={taxonomy} permissions={permissions || []} onChanged={load} />
+    </div>
+  )
+}
+
+export function SkinReviewQueue({ defaultStatus = 'pending_review' }) {
+  const permissions = useMyPermissions()
+  const [taxonomy, setTaxonomy] = useState([])
+  const linked = typeof window === 'undefined' ? null : new URLSearchParams(window.location.search).get('assessment') // alert link: opens that case directly
+  const [linkedOpen, setLinkedOpen] = useState(!!linked)
+  const [status, setStatus] = useState(defaultStatus)
   const [items, setItems] = useState([])
   const [open, setOpen] = useState(null)
   const [error, setError] = useState(null)
@@ -710,6 +747,7 @@ export function SkinReviewQueue() {
         ))}
       </div>
       {error && <p className="text-sm text-red-600">{error}</p>}
+      {linked && linkedOpen && <ReviewDrawer id={linked} taxonomy={taxonomy} permissions={permissions} onClose={() => setLinkedOpen(false)} onChanged={load} />}
       {items.map((it) => (
         <div key={it.id}>
           <button className="flex w-full items-center justify-between rounded-lg border border-gray-200 bg-white p-3 text-left hover:bg-gray-50" onClick={() => setOpen(open === it.id ? null : it.id)}>

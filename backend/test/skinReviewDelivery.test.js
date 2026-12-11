@@ -26,6 +26,9 @@ async function newAssessment(leadId, { urgent = false, extra = {} } = {}) {
   await concernSvc.replaceCustomerConcerns(leadId, { slugs: ['dryness'] })
   return assess.createFromConsultation(leadId, c.id)
 }
+// Customer-facing deliveries / audit rows only: the Super Admin review alert is separate.
+const custDeliveries = (id) => env.prisma.skinAssessmentDelivery.rows.filter((x) => x.assessmentId === id && x.kind !== 'review_notification')
+const custEvents = (id) => env.prisma.skinAssessmentEvent.rows.filter((e) => e.assessmentId === id && !/^review_notif/.test(e.action))
 const sentCount = () => env.sent.telegram.length + env.sent.email.length + env.sent.whatsapp.length
 
 before(async () => {
@@ -67,12 +70,12 @@ test('approve -> explicit send delivers once with full audit; duplicate and conc
   const done = env.prisma.skinAssessment.rows.find((x) => x.id === a.id)
   assert.equal(done.status, 'sent')
   assert.ok(done.sentAt)
-  const [d] = env.prisma.skinAssessmentDelivery.rows.filter((x) => x.assessmentId === a.id)
+  const [d] = custDeliveries(a.id)
   assert.deepEqual([d.kind, d.channel, d.status, d.version, d.sentBy], ['report', 'telegram', 'sent', 1, ADMIN])
   assert.ok(d.sentAt)
-  const actions = env.prisma.skinAssessmentEvent.rows.filter((e) => e.assessmentId === a.id).map((e) => e.action)
+  const actions = custEvents(a.id).map((e) => e.action)
   assert.deepEqual(actions, ['created', 'approved', 'sent'])
-  assert.ok(env.prisma.skinAssessmentEvent.rows.filter((e) => e.assessmentId === a.id && e.action !== 'created').every((e) => e.actor === ADMIN))
+  assert.ok(custEvents(a.id).filter((e) => e.action !== 'created').every((e) => e.actor === ADMIN))
 })
 
 test('telegram delivery HTML-escapes the report', async () => {
@@ -145,7 +148,7 @@ test('request-info sends ONLY the admin-written message, never the assessment, a
   assert.ok(!env.sent.telegram[before].text.includes('MICAHSKIN Skin Assessment'))
   await assert.rejects(() => assess.requestInformation(a.id, ADMIN, msg), (e) => e.status === 409) // same message again
   await assert.rejects(() => assess.requestInformation(a.id, ADMIN, '  '), (e) => e.status === 400)
-  const d = env.prisma.skinAssessmentDelivery.rows.find((x) => x.assessmentId === a.id)
+  const d = custDeliveries(a.id)[0]
   assert.equal(d.kind, 'info_request')
   const back = await assess.returnToReview(a.id, ADMIN, 'customer replied')
   assert.equal(back.status, 'pending_review')
@@ -157,11 +160,11 @@ test('a failed delivery keeps the report approved, records the failure, and can 
   env.behaviour.telegram = { success: false }
   await assert.rejects(() => assess.sendAssessment(a.id, ADMIN), (e) => e.status === 502)
   assert.equal(env.prisma.skinAssessment.rows.find((x) => x.id === a.id).status, 'approved')
-  assert.equal(env.prisma.skinAssessmentDelivery.rows.find((x) => x.assessmentId === a.id).status, 'failed')
+  assert.equal(custDeliveries(a.id)[0].status, 'failed')
   env.behaviour.telegram = { success: true }
   const ok = await assess.sendAssessment(a.id, ADMIN)
   assert.equal(ok.assessment.status, 'sent')
-  assert.equal(env.prisma.skinAssessmentDelivery.rows.filter((x) => x.assessmentId === a.id).length, 1) // same idempotent row
+  assert.equal(custDeliveries(a.id).length, 1) // same idempotent row
 })
 
 test('delivery channel: requested channel needs contact on file; email works', async () => {
@@ -235,7 +238,7 @@ test('authorised admin API: invalid transition -> 409, bad slug -> 400, send flo
   const sent = await call(`/api/admin/skin/assessments/${a.id}/send`, { method: 'POST', auth: true })
   assert.equal(sent.status, 200)
   assert.equal(env.sent.telegram.length, before + 1)
-  const row = env.prisma.skinAssessmentDelivery.rows.find((x) => x.assessmentId === a.id)
+  const row = custDeliveries(a.id)[0]
   assert.match(row.sentBy, /^admin:legacy-[0-9a-f]{8}:super_admin$/)
   assert.equal((await call('/api/admin/skin/leads/h1/concerns', { method: 'POST', auth: true, body: { slug: 'nope' } })).status, 400)
   const dup = await call('/api/admin/skin/leads/h1/concerns', { method: 'POST', auth: true, body: { slug: 'dryness' } })

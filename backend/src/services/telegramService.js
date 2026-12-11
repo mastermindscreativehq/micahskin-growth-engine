@@ -6,11 +6,12 @@ const TELEGRAM_ACADEMY_BOT_TOKEN  = process.env.TELEGRAM_ACADEMY_BOT_TOKEN
 const TELEGRAM_ACADEMY_BOT_USERNAME = process.env.TELEGRAM_ACADEMY_BOT_USERNAME
 const TELEGRAM_CHAT_ID            = process.env.TELEGRAM_CHAT_ID
 
-async function sendTelegramMessage(text) {
-  if (!TELEGRAM_LEAD_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
+async function sendTelegramMessage(text, chatIdOverride) {
+  const chatId = chatIdOverride || TELEGRAM_CHAT_ID
+  if (!TELEGRAM_LEAD_BOT_TOKEN || !chatId) {
     const missing = [
       !TELEGRAM_LEAD_BOT_TOKEN && 'TELEGRAM_LEAD_BOT_TOKEN',
-      !TELEGRAM_CHAT_ID        && 'TELEGRAM_CHAT_ID',
+      !chatId                  && 'TELEGRAM_CHAT_ID',
     ].filter(Boolean).join(', ')
     console.warn(`[Telegram] Admin notify skipped — missing env vars: ${missing}`)
     return { skipped: true }
@@ -23,7 +24,7 @@ async function sendTelegramMessage(text) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        chat_id: TELEGRAM_CHAT_ID,
+        chat_id: chatId,
         text,
         parse_mode: 'HTML',
       }),

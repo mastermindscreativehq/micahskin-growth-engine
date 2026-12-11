@@ -93,7 +93,7 @@ test('once an individual account exists the shared password is refused and email
   assert.equal((await login('doc', 'doc@x.com')).status, 200)
   const me = (await call('GET', '/api/auth/me', { sid: 'doc' })).json
   assert.equal(me.role, 'clinical_reviewer')
-  assert.ok(me.permissions.includes('skin:approve') && !me.permissions.includes('skin:send'))
+  assert.ok(!me.permissions.includes('skin:approve') && !me.permissions.includes('skin:edit_assessment') && !me.permissions.includes('skin:send') && me.permissions.includes('skin:clear_escalation'))
   assert.ok(['login', 'login_failed'].every((a) => auditActions().includes(a)))
 })
 
@@ -143,13 +143,18 @@ test('skin APIs enforce role permissions and record the acting admin and role', 
   // analytics: not for the clinical reviewer
   assert.equal((await call('GET', '/api/admin/skin/analytics', { sid: 'doc' })).status, 403)
   assert.equal((await call('GET', '/api/admin/skin/analytics', { sid: 'skin' })).status, 200)
-  // clinical reviewer approves but cannot send
-  assert.equal((await call('POST', `/api/admin/skin/assessments/${a.id}/approve`, { sid: 'doc' })).status, 200)
+  // only the Super Admin edits and approves; clinical reviewer and skincare admin cannot
+  for (const sid of ['doc', 'skin']) {
+    assert.equal((await call('POST', `/api/admin/skin/assessments/${a.id}/approve`, { sid })).status, 403)
+    assert.equal((await call('PATCH', `/api/admin/skin/assessments/${a.id}`, { sid, body: { customerText: 'x' } })).status, 403)
+  }
+  assert.equal((await call('POST', `/api/admin/skin/assessments/${a.id}/approve`, { sid: 'root' })).status, 200)
   assert.equal((await call('POST', `/api/admin/skin/assessments/${a.id}/send`, { sid: 'doc' })).status, 403)
   assert.equal(env.sent.telegram.length, 0)
   const approved = events(a.id).find((e) => e.action === 'approved')
   const doc = env.prisma.adminUser.rows.find((r) => r.email === 'doc@x.com')
-  assert.equal(approved.actor, `admin:${doc.id}:clinical_reviewer`)
+  const rootUser = env.prisma.adminUser.rows.find((r) => r.email === 'root@x.com')
+  assert.equal(approved.actor, `admin:${rootUser.id}:super_admin`)
   // skincare admin can send what was approved
   assert.equal((await call('POST', `/api/admin/skin/assessments/${a.id}/send`, { sid: 'skin' })).status, 200)
   assert.equal(env.sent.telegram.length, 1)
@@ -172,7 +177,8 @@ test('only Clinical Reviewer / Super Admin can approve or clear an escalated cas
   assert.equal((await call('POST', `/api/admin/skin/assessments/${a.id}/return-to-review`, { sid: 'doc', body: { note: 'reviewed images and history' } })).status, 200)
   // still flagged: a skincare admin may not approve an escalation-flagged case
   assert.equal((await call('POST', `/api/admin/skin/assessments/${a.id}/approve`, { sid: 'skin' })).status, 403)
-  assert.equal((await call('POST', `/api/admin/skin/assessments/${a.id}/approve`, { sid: 'doc' })).status, 200)
+  assert.equal((await call('POST', `/api/admin/skin/assessments/${a.id}/approve`, { sid: 'doc' })).status, 403) // may clear, never approve
+  assert.equal((await call('POST', `/api/admin/skin/assessments/${a.id}/approve`, { sid: 'root' })).status, 200)
 })
 
 test('concern edits are permission-checked and audited', async () => {

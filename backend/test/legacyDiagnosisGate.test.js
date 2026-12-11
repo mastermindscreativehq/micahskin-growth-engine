@@ -26,6 +26,7 @@ env.prisma.lead.findMany = async ({ where } = {}) => env.prisma.lead.rows.filter
   if (where.OR && !pendingOrNull(r)) return false
   if (where.NOT && r.imageUploadStatus === 'pending') return false
   if (where.productRecoSent === false && r.productRecoSent) return false
+  if (where.productRecoSendAfter && !(r.productRecoSendAfter && new Date(r.productRecoSendAfter) <= where.productRecoSendAfter.lte)) return false // null = not scheduled
   return true
 }).map((r) => ({ ...r }))
 const origUpdateMany = env.prisma.lead.updateMany
@@ -110,7 +111,7 @@ test('approved send flips lead state and restarts follow-up clocks (no instant c
   assert.equal(l.diagnosisSent, true)
   assert.equal(l.diagnosisStatus, 'sent')
   assert.ok(l.checkInSendAfter > new Date(), 'check-in must be in the future')
-  assert.ok(l.productRecoSendAfter > new Date())
+  assert.ok(!(l.productRecoSendAfter > new Date()), 'delivery no longer schedules an automatic product follow-up')
   assert.equal(env.sent.telegram.length, 1)
   assert.ok(!/LEGACY-/.test(sentText()), 'sent report must not contain legacy diagnosis text')
 })
@@ -132,6 +133,12 @@ test('product reco worker skips leads with no sent, non-escalated assessment', a
   await engine._processProductRecos()
   assert.equal(env.sent.telegram.length, before, 'legacy diagnosisSent flag alone must not release products')
   assert.equal(leadRow(l.id).productRecoStatus, 'skipped')
+  // retired cleanly: not marked as sent, no longer scheduled, never re-evaluated
+  assert.equal(leadRow(l.id).productRecoSent, false)
+  assert.equal(leadRow(l.id).productRecoSendAfter, null)
+  const at = leadRow(l.id).lastActionAt
+  await engine._processProductRecos()
+  assert.equal(leadRow(l.id).lastActionAt, at)
 })
 
 test('legacy diagnosis builders are gone and no sender embeds unreviewed diagnosis text', () => {

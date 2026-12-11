@@ -397,6 +397,16 @@ async function _processDiagnosisSends() {
 }
 
 /**
+ * A2. Review alerts + approval-gated delivery. Alerts the Super Admin about assessments awaiting review
+ * (retrying failed alerts) and delivers only assessments that are approved and due.
+ */
+async function _processReviewAndApprovedDeliveries() {
+  const { sweepReviewNotifications, processApprovedDeliveries } = require('./skinAssessmentService')
+  await sweepReviewNotifications()
+  await processApprovedDeliveries()
+}
+
+/**
  * B. Check-in sends — T+24h. Only fires after diagnosis has been delivered.
  */
 async function _processCheckIns() {
@@ -551,10 +561,13 @@ async function _processProductRecos() {
         .sort((a, b) => new Date(b.sentAt || 0) - new Date(a.sentAt || 0))[0]
       const msg = sent ? buildProductRecommendationMessage(lead, sent.productMatches) : null
       if (!msg) {
-        console.warn(`[ActionEngine] skipped product reco (no product data) → ${lead.id}`)
+        // RETIRED path: dermatology assessments no longer carry product matches, so there is nothing to send here.
+        // Product offers go through the admin-approved quote flow (ProductQuotePanel -> Send Diagnosis+Quote).
+        // Release the claim and de-schedule so the lead is not marked "products sent" and is never re-evaluated.
+        console.log(`[ActionEngine] product reco retired for ${lead.id}: offers go through the admin-approved quote flow`)
         await prisma.lead.update({
           where: { id: lead.id },
-          data:  { productRecoStatus: 'skipped', lastActionType: 'product_reco', lastActionAt: now },
+          data:  { productRecoSent: false, productRecoSendAfter: null, productRecoStatus: 'skipped', lastActionType: 'product_reco', lastActionAt: now },
         })
         continue
       }
@@ -885,6 +898,7 @@ async function _processCourseOffers() {
 async function runPendingLeadActions() {
   try {
     await _processDiagnosisSends()
+    await _processReviewAndApprovedDeliveries()
     await _processCheckIns()
     await _processProductRecos()
     await _processAcademyOffers()

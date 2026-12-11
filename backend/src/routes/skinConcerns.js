@@ -93,9 +93,9 @@ const assertCanApprove = async (req) => {
     throw e
   }
 }
-adminRouter.get('/assessments', needs('skin:view'), wrap((req) => assessSvc.listAssessments({ status: req.query.status, take: req.query.take, skip: req.query.skip })))
+adminRouter.get('/assessments', needs('skin:view'), wrap((req) => assessSvc.listAssessments({ status: req.query.status, leadId: req.query.leadId, take: req.query.take, skip: req.query.skip })))
 adminRouter.get('/assessments/:id', needs('skin:view'), wrap((req) => assessSvc.getReviewDetail(req.params.id)))
-adminRouter.patch('/assessments/:id', needs('skin:edit'), wrap((req) => assessSvc.editAssessment(req.params.id, actorOf(req), req.body || {})))
+adminRouter.patch('/assessments/:id', needs('skin:edit_assessment'), wrap((req) => assessSvc.editAssessment(req.params.id, actorOf(req), req.body || {})))
 adminRouter.post('/assessments/:id/approve', needs('skin:approve'), wrap(async (req) => { await assertCanApprove(req); return assessSvc.approve(req.params.id, actorOf(req)) }))
 adminRouter.post('/assessments/:id/reject', needs('skin:reject'), wrap((req) => assessSvc.reject(req.params.id, actorOf(req), req.body?.reason)))
 adminRouter.post('/assessments/:id/escalate', needs('skin:escalate'), wrap((req) => assessSvc.escalate(req.params.id, actorOf(req), req.body?.reason)))
@@ -108,6 +108,9 @@ adminRouter.post('/assessments/:id/return-to-review', needs('skin:edit'), wrap(a
   }
   return assessSvc.returnToReview(req.params.id, actorOf(req), req.body?.note)
 }))
+// Retry the admin Telegram review alert (never approves anything).
+adminRouter.post('/assessments/:id/clinical-note', needs('skin:clinical_notes'), wrap((req) => assessSvc.addClinicalNote(req.params.id, actorOf(req), req.body?.note)))
+adminRouter.post('/assessments/:id/notify-review', needs('skin:clinical_notes'), wrap((req) => assessSvc.retryReviewNotification(req.params.id)))
 adminRouter.post('/assessments/:id/request-info', needs('skin:request_info'), wrap((req) => assessSvc.requestInformation(req.params.id, actorOf(req), req.body?.message, { channel: req.body?.channel })))
 adminRouter.post('/assessments/:id/send', needs('skin:send'), wrap((req) => assessSvc.sendAssessment(req.params.id, actorOf(req), { channel: req.body?.channel })))
 adminRouter.post('/assessments/:id/analyze-images', needs('skin:analyze_images'), wrap(async (req) => {

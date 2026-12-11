@@ -283,6 +283,7 @@ async function getAllLeads({ search, status, source, sourceType, priority, inten
         { fullName: { contains: search, mode: 'insensitive' } },
         { email: { contains: search, mode: 'insensitive' } },
         { phone: { contains: search, mode: 'insensitive' } },
+        { id: search }, // exact id: lets a review alert link open the lead
       ],
     })
   }

@@ -38,7 +38,7 @@ test('assessment is structured, saved as pending_review, and never contacts the 
   assert.equal(a.status, 'pending_review')
   assert.equal(a.version, 1)
   for (const k of ['reportedConcerns', 'aiObservedFeatures', 'primaryConcern', 'secondaryConcerns', 'possibleExplanations', 'uncertainty',
-    'safetyFlags', 'escalation', 'cosmeticGuidance', 'productMatches', 'missingInfo', 'followUpQuestions', 'imageAnalysis']) {
+    'safetyFlags', 'escalation', 'careGuidance', 'whenToSeekMedicalHelp', 'missingInfo', 'followUpQuestions', 'imageAnalysis']) {
     assert.ok(k in a.report, `report.${k} missing`)
   }
   assert.equal(a.report.primaryConcern.slug, 'dryness')
@@ -125,31 +125,35 @@ test('product matching: only real, verified, suitable catalogue products; otherw
   assert.ok(reasons(product({ sensitivityFriendly: false }), { ...ctx, sensitive: true }).includes('sensitivity_suitability_not_established'))
 })
 
-test('unsafe or unverified catalogue gives NO recommendation and invents nothing', async () => {
+test('the assessment contains no products and never touches the catalogue; it works with none available', async () => {
   env.prisma.skincareProduct.rows.length = 0
-  env.prisma.skincareProduct.rows.push(product({ keyIngredients: [], concernsSupported: ['dry_skin'] }))
-  const c = await makeLead('l5', { customer: ['dryness'], answers: { stage_3: 'dry for months' } })
+  env.prisma.skincareProduct.rows.push(product({ productName: 'Real Cream', price: 7500 })) // a perfect match exists
+  let queried = 0
+  const orig = env.prisma.skincareProduct.findMany
+  env.prisma.skincareProduct.findMany = (...args) => { queried++; return orig(...args) }
+  const c = await makeLead('l5', { customer: ['dryness'], answers: { stage_3: 'dry for months', stage_7: 'soap', stage_5: 'none' } })
   const a = await assess.createFromConsultation('l5', c.id)
+  env.prisma.skincareProduct.findMany = orig
+  assert.equal(queried, 0, 'assessment generation must not query the product catalogue')
   assert.deepEqual(a.productMatches, [])
-  assert.match(a.report.productNote, /No sufficiently verified/)
-  assert.ok(!/CATALOGUE SUGGESTIONS/.test(a.customerText))
-  // an empty catalogue behaves the same
+  for (const banned of ['productMatches', 'productNote', 'excludedProducts', 'cosmeticGuidance']) assert.ok(!(banned in a.report), banned)
+  assert.ok(!/CATALOGUE|Real Cream|7500|routine|morning|evening|serum|moisturi[sz]er|cleanser|sunscreen|buy|shop|discount/i.test(a.customerText), 'no product, routine or sales wording')
+  assert.match(a.customerText, /WHEN TO SEEK MEDICAL HELP/)
+  // approval does not depend on any product being available
   env.prisma.skincareProduct.rows.length = 0
-  const c2 = await makeLead('l6', { customer: ['dryness'], answers: {} })
-  assert.deepEqual((await assess.createFromConsultation('l6', c2.id)).productMatches, [])
+  const ap = await assess.approve(a.id, 'admin:t')
+  assert.equal(ap.status, 'approved')
 })
 
-test('matches use only catalogue facts (name, price, ingredients, link) — nothing fabricated', async () => {
-  env.prisma.skincareProduct.rows.length = 0
-  const p = product({ productName: 'Real Cream', price: 7500, purchaseUrl: 'https://shop.example/real' })
-  env.prisma.skincareProduct.rows.push(p)
-  const c = await makeLead('l7', { customer: ['dryness'], answers: { stage_3: 'dry for months', stage_7: 'soap', stage_5: 'none' } })
-  const a = await assess.createFromConsultation('l7', c.id)
-  assert.equal(a.productMatches.length, 1)
-  const m = a.productMatches[0]
-  assert.equal(m.productId, p.id)
-  assert.equal(m.price, 7500)
-  assert.equal(m.purchaseUrl, 'https://shop.example/real')
-  assert.deepEqual(m.keyIngredients, p.keyIngredients)
-  assert.match(m.limitations, /does not treat medical conditions/)
+test('legacy product text or matches on an assessment block approval and sending until removed', async () => {
+  const c = await makeLead('l6', { customer: ['dryness'], answers: { stage_3: 'dry for months' } })
+  const a = await assess.createFromConsultation('l6', c.id)
+  const r = env.prisma.skinAssessment.rows.find((x) => x.id === a.id)
+  r.customerText += '\n\nCATALOGUE SUGGESTIONS (cosmetic)\n- Foo\n\nTO IMPROVE THIS ASSESSMENT'
+  await assert.rejects(() => assess.approve(a.id, 'admin:t'), (e) => e.status === 409 && /handled separately/.test(e.message))
+  r.customerText = r.customerText.replace(/\n\nCATALOGUE[\s\S]*?(?=TO IMPROVE)/, '\n\n')
+  r.productMatches = [{ name: 'Foo' }]
+  await assert.rejects(() => assess.approve(a.id, 'admin:t'), (e) => e.status === 409)
+  r.productMatches = []
+  assert.equal((await assess.approve(a.id, 'admin:t')).status, 'approved')
 })
