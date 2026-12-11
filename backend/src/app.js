@@ -201,6 +201,10 @@ app.use('/api/payments', paymentsRouter)
 // Fulfillment orders
 app.use('/api/fulfillment', fulfillmentRouter)
 
+// Skin review routes enforce their own per-role permissions (Clinical Reviewers included), so they must be mounted
+// BEFORE the generic /api/admin router, whose login gate excludes Clinical Reviewers.
+app.use('/api/admin/skin', skinConcernsAdminRouter)
+
 // Admin aggregation endpoints (command center, etc.)
 app.use('/api/admin', adminRouter)
 
@@ -221,7 +225,6 @@ app.use('/api/bundles', bundlesRouter)
 
 // Dermatology Intelligence: public taxonomy + admin-only analytics/review/delivery
 app.use('/api/skin-concerns', skinConcernsPublicRouter)
-app.use('/api/admin/skin', skinConcernsAdminRouter)
 app.use('/api/admin/users', adminUsersRouter) // mounted before the generic /api/admin router
 
 // ─────────────────────────────────────────────────────────────

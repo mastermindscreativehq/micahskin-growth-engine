@@ -136,24 +136,24 @@ test('new customer information withdraws an approval, re-alerts the admin and bl
   assert.equal(customerMsgs(), before)
 })
 
-test('escalated and rejected diagnoses are never delivered; escalation alert says clinical review is needed', async () => {
+test('escalated and rejected diagnoses are never delivered; escalation alert says review is needed', async () => {
   const esc = await seed('w4', { message: 'a mole that changed and a sore that will not heal for months' })
   assert.equal(esc.status, 'escalated')
-  assert.match(env.sent.admin.at(-1).text, /Escalated — clinical review required/)
+  assert.match(env.sent.admin.at(-1).text, /Escalated — review required/)
   const rej = await seed('w5')
   await api(rej.id, 'reject', { reason: 'wrong' })
   const before = customerMsgs()
   assert.equal(await assess.processApprovedDeliveries(), 0)
   await assert.rejects(() => assess.sendAssessment(esc.id, 'system:scheduler'), (e) => e.status === 409)
   await assert.rejects(() => assess.sendAssessment(rej.id, 'system:scheduler'), (e) => e.status === 409)
-  assert.equal((await api(esc.id, 'approve')).status, 409) // Super Admin cannot approve past an open escalation
+  assert.equal((await api(esc.id, 'approve')).status, 400) // Super Admin must acknowledge the escalation first
   assert.equal(customerMsgs(), before)
 })
 
 test('an escalation-flagged case that was cleared is not auto-delivered (explicit send only)', async () => {
   const a = await seed('w6', { message: 'a mole that changed' })
   await api(a.id, 'return-to-review', { note: 'clinician reviewed' })
-  assert.equal((await api(a.id, 'approve')).status, 200)
+  assert.equal((await api(a.id, 'approve', { acknowledgeEscalation: true })).status, 200)
   assert.equal(row(a.id).escalationRequired, true)
   const before = customerMsgs()
   assert.equal(await assess.processApprovedDeliveries(), 0)

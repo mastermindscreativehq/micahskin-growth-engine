@@ -7,7 +7,8 @@
  *  - Nothing here sends to a customer except sendAssessment() / requestInformation().
  *  - New assessments are saved as pending_review (or escalated when urgent signs found).
  *  - The assessment never contains product recommendations (Product Intelligence is a separate pipeline).
- *  - Escalated cases cannot be approved directly; a clinical reviewer clears them back to Super Admin review.
+ *  - Escalated cases go to the Clinical Reviewer queue; the reviewer documents findings, but Super Admin has final authority
+ *    and may approve an escalated case after acknowledging the escalation and any clinical findings.
  *  - Approval is an ADMIN review of a cosmetic report, never a clinician diagnosis.
  *  - Every state change writes a skin_assessment_events row.
  */
@@ -34,7 +35,7 @@ const TRANSITIONS = {
   draft: ['pending_review', 'rejected'],
   pending_review: ['approved', 'rejected', 'needs_information', 'escalated'],
   needs_information: ['pending_review', 'rejected', 'escalated'],
-  escalated: ['pending_review', 'rejected'], // never directly to approved
+  escalated: ['pending_review', 'rejected', 'approved'], // approved only by Super Admin after acknowledging the escalation
   approved: ['sent', 'pending_review', 'rejected', 'escalated'],
   rejected: [],
   sent: [],
@@ -433,12 +434,17 @@ async function moveStatus(a, to, actor, action, extra = {}, meta = null) {
   return load(a.id)
 }
 
-async function approve(id, actor) {
+async function approve(id, actor, { acknowledgeEscalation } = {}) {
   const a = await load(id)
-  if (a.status === 'escalated') throw new AssessmentError('An escalated case cannot be approved directly; return it to review with a documented reason first', 409)
+  if (a.escalationRequired && acknowledgeEscalation !== true) {
+    throw new AssessmentError('Acknowledge the escalation flags and clinical findings before approving this case')
+  }
   assertNoProducts(a)
+  // Audit: who reviewed clinically (notes / findings), and that Super Admin acknowledged them. The escalation flag and safety text stay.
+  const events = await prisma.skinAssessmentEvent.findMany({ where: { assessmentId: id } })
+  const clinicalReviewers = [...new Set(events.filter((e) => ['clinical_note', 'returned_to_review'].includes(e.action) && /:clinical_reviewer$/.test(e.actor || '')).map((e) => e.actor))]
   return moveStatus(a, 'approved', actor, 'approved', { approvedVersion: a.version, approvedBy: actor, approvedAt: new Date() },
-    { note: 'admin review of cosmetic report; not a clinician diagnosis' })
+    { note: 'admin review of cosmetic report; not a clinician diagnosis', ...(a.escalationRequired ? { escalationAcknowledged: true, clinicalReviewers } : {}) })
 }
 
 async function reject(id, actor, reason) {
@@ -479,9 +485,7 @@ async function returnToReview(id, actor, note) {
   const a = await load(id)
   if (a.status === 'escalated' && !String(note || '').trim()) throw new AssessmentError('A reason is required to return an escalated case to review')
   const out = await moveStatus(a, 'pending_review', actor, 'returned_to_review', {}, { note: String(note || '').slice(0, 500) })
-  // Clearing an escalation only returns the case to Super Admin review: it neither approves nor sends anything.
-  if (a.status === 'escalated') await notifyReview(id, 'cleared' + await countEvents(id, ['returned_to_review']))
-  return out
+  return out // returning findings only hands the case to Super Admin: it neither approves nor sends anything
 }
 
 /** Internal clinical review note: attributed, append-only (audit event), never customer-facing, never changes status/version. */
@@ -620,7 +624,7 @@ async function requestInformation(id, actor, message, { channel } = {}) {
   if (!text) throw new AssessmentError('An information-request message is required')
   if (text.length > 2000) throw new AssessmentError('Message too long (max 2000 characters)')
   const a = await load(id)
-  if (!['pending_review', 'needs_information'].includes(a.status)) {
+  if (!['pending_review', 'needs_information', 'escalated'].includes(a.status)) {
     throw new AssessmentError(`Cannot request information while status is ${a.status}`, 409)
   }
   const lead = await prisma.lead.findUnique({ where: { id: a.leadId } })
@@ -636,7 +640,7 @@ async function requestInformation(id, actor, message, { channel } = {}) {
     await logEvent(id, 'info_request_failed', { actor, version: a.version, meta: { channel: ch, error: result.error } })
     throw new AssessmentError(`Delivery failed (${result.error}).`, 502)
   }
-  if (a.status === 'needs_information') {
+  if (a.status === 'needs_information' || a.status === 'escalated') { // an escalated case stays escalated (and in the reviewer queue)
     await logEvent(id, 'info_requested', { actor, fromStatus: a.status, toStatus: a.status, version: a.version, meta: { channel: ch } })
     return load(id)
   }
@@ -647,8 +651,7 @@ async function requestInformation(id, actor, message, { channel } = {}) {
 
 // Admin alert channels. Only Telegram exists today; a WhatsApp admin channel can be added here later
 // without touching the review workflow. A failed alert never changes assessment status (it is NOT approval).
-// Escalations go to TELEGRAM_CLINICAL_CHAT_ID when set (the clinical reviewers' chat), otherwise the admin chat.
-const ADMIN_CHANNELS = { telegram: (text, { clinical } = {}) => sendTelegramMessage(text, clinical ? process.env.TELEGRAM_CLINICAL_CHAT_ID || undefined : undefined) }
+const ADMIN_CHANNELS = { telegram: (text) => sendTelegramMessage(text) }
 const NOTIFY_KIND = 'review_notification'
 const NOTIFY_MAX_FAILURES = 5
 const AWAITING_REVIEW = ['pending_review', 'escalated']
@@ -660,20 +663,17 @@ const reviewLink = (param, id) => {
 
 /**
  * Short alert: identifiers, concern summary and (for escalations) the reason. The assessment text never goes to Telegram.
- * Escalations link straight to the assessment in the clinical review queue (works for the Clinical Reviewer role);
- * review alerts link to the lead in the CRM.
+ * Escalations link straight to the assessment in Skin Reviews; other alerts link to the lead in the CRM.
  */
 function buildReviewAlert(a, lead, { tag = 'new', reason = null } = {}) {
   const r = a.report || {}
   const names = [r.primaryConcern?.name, ...(r.secondaryConcerns || []).map((c) => c.name)].filter(Boolean)
   const flags = (a.safetyFlags || []).map((f) => String(f).replace(/_/g, ' ')).join(', ')
-  const cleared = tag.startsWith('cleared')
   const escalated = a.status === 'escalated'
   const link = escalated ? reviewLink('assessment', a.id) : reviewLink('lead', a.leadId)
   const lines = [
-    escalated ? '🚨 <b>Escalated — clinical review required</b>'
-      : cleared ? '✅ <b>Clinical review complete — awaiting Super Admin approval</b>'
-        : '📝 <b>Diagnosis awaiting Super Admin approval</b>',
+    escalated ? '🚨 <b>Escalated — review required</b>'
+      : '📝 <b>Diagnosis awaiting Super Admin approval</b>',
     '',
     `<b>Lead:</b> ${escapeHtml(lead?.fullName || '—')}`,
     `<b>Lead ID:</b> <code>${escapeHtml(a.leadId)}</code>`,
@@ -683,10 +683,8 @@ function buildReviewAlert(a, lead, { tag = 'new', reason = null } = {}) {
   if (escalated) {
     lines.push(`<b>Escalation reason:</b> ${escapeHtml((reason || flags || 'warning signs found').slice(0, 200))}`)
     if (flags && reason) lines.push(`<b>Flags:</b> ${escapeHtml(flags.slice(0, 200))}`)
-    lines.push('A clinical reviewer must review, document and clear or escalate further. Nothing has been sent to the customer.')
-  } else {
-    lines.push(cleared ? 'Clearing an escalation is not approval. Nothing has been sent to the customer.' : 'Nothing has been sent to the customer.')
   }
+  lines.push('Nothing has been sent to the customer.')
   lines.push(link ? `<b>Review:</b> ${escapeHtml(link)}` : 'Open the case in the MICAHSKIN CRM to review.')
   return lines.join('\n')
 }
@@ -707,7 +705,7 @@ async function notifyReview(id, tag = 'new', { reason = null } = {}) {
     let result
     try {
       const why = reason || (await prisma.skinAssessmentEvent.findMany({ where: { assessmentId: id } })).filter((e) => ['escalated', 'escalated_further'].includes(e.action) && e.meta?.reason).sort(newestFirst)[0]?.meta?.reason || null
-      const r = await ADMIN_CHANNELS.telegram(buildReviewAlert(a, lead, { tag, reason: why }), { clinical: a.status === 'escalated' })
+      const r = await ADMIN_CHANNELS.telegram(buildReviewAlert(a, lead, { tag, reason: why }))
       result = r?.success ? { ok: true } : { ok: false, error: r?.skipped ? 'telegram_not_configured' : 'telegram_send_failed' }
     } catch {
       result = { ok: false, error: 'notification_exception' }

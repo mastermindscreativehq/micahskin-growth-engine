@@ -87,15 +87,15 @@ test('telegram delivery HTML-escapes the report', async () => {
   assert.equal(env.sent.telegram[before].text, 'Hello &lt;b&gt;x&lt;/b&gt; &amp; more')
 })
 
-test('escalated cases cannot be approved directly or sent as a product recommendation', async () => {
+test('escalated cases need acknowledgement to approve and never carry product recommendations', async () => {
   const a = await newAssessment('r3', { urgent: true })
   assert.equal(a.status, 'escalated')
-  await assert.rejects(() => assess.approve(a.id, ADMIN), (e) => e.status === 409)
+  await assert.rejects(() => assess.approve(a.id, ADMIN), (e) => e.status === 400) // acknowledgement required
   await assert.rejects(() => assess.returnToReview(a.id, ADMIN, '  '), (e) => e.status === 400) // documented reason required
   const reviewed = await assess.returnToReview(a.id, ADMIN, 'Reviewed with on-call doctor; sending referral advice only')
   assert.equal(reviewed.status, 'pending_review')
   assert.deepEqual(reviewed.productMatches, [])
-  const approved = await assess.approve(a.id, ADMIN)
+  const approved = await assess.approve(a.id, ADMIN, { acknowledgeEscalation: true })
   assert.equal(approved.approvedBy, ADMIN)
   assert.equal(approved.escalationRequired, true) // flag survives; content stays referral-only
   assert.ok(!/CATALOGUE SUGGESTIONS/.test(approved.customerText))
@@ -103,7 +103,7 @@ test('escalated cases cannot be approved directly or sent as a product recommend
   const b = await newAssessment('r3b', { urgent: true })
   await assess.returnToReview(b.id, ADMIN, 'reviewed')
   env.prisma.skinAssessment.rows.find((x) => x.id === b.id).productMatches = [{ productId: 'p' }]
-  await assert.rejects(() => assess.approve(b.id, ADMIN), (e) => e.status === 409)
+  await assert.rejects(() => assess.approve(b.id, ADMIN, { acknowledgeEscalation: true }), (e) => e.status === 409)
 })
 
 test('manual escalation strips product matches and records the reason', async () => {

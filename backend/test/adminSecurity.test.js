@@ -162,12 +162,13 @@ test('skin APIs enforce role permissions and record the acting admin and role', 
   assert.match(sentBy, /^admin:.+:skincare_admin$/)
 })
 
-test('only Clinical Reviewer / Super Admin can approve or clear an escalated case', async () => {
+test('Super Admin alone approves an escalated case (after acknowledging); reviewer returns findings; skincare cannot clear', async () => {
   leadRow('p2', { message: 'a sore that will not heal for months and a mole that changed' })
   const a = (await assess.createFromLeadIntake('p2')).assessment
   assert.equal(a.status, 'escalated')
-  // nobody can approve an escalated case directly
-  assert.equal((await call('POST', `/api/admin/skin/assessments/${a.id}/approve`, { sid: 'root' })).status, 409)
+  // reviewer and skincare admin cannot approve; Super Admin must acknowledge the escalation first
+  for (const sid of ['doc', 'skin']) assert.equal((await call('POST', `/api/admin/skin/assessments/${a.id}/approve`, { sid, body: { acknowledgeEscalation: true } })).status, 403)
+  assert.equal((await call('POST', `/api/admin/skin/assessments/${a.id}/approve`, { sid: 'root' })).status, 400)
   // skincare admin cannot clear it
   const denied = await call('POST', `/api/admin/skin/assessments/${a.id}/return-to-review`, { sid: 'skin', body: { note: 'looks fine' } })
   assert.equal(denied.status, 403)
@@ -175,10 +176,12 @@ test('only Clinical Reviewer / Super Admin can approve or clear an escalated cas
   // clinical reviewer can, with a reason
   assert.equal((await call('POST', `/api/admin/skin/assessments/${a.id}/return-to-review`, { sid: 'doc', body: {} })).status, 400)
   assert.equal((await call('POST', `/api/admin/skin/assessments/${a.id}/return-to-review`, { sid: 'doc', body: { note: 'reviewed images and history' } })).status, 200)
-  // still flagged: a skincare admin may not approve an escalation-flagged case
-  assert.equal((await call('POST', `/api/admin/skin/assessments/${a.id}/approve`, { sid: 'skin' })).status, 403)
-  assert.equal((await call('POST', `/api/admin/skin/assessments/${a.id}/approve`, { sid: 'doc' })).status, 403) // may clear, never approve
-  assert.equal((await call('POST', `/api/admin/skin/assessments/${a.id}/approve`, { sid: 'root' })).status, 200)
+  assert.equal((await call('POST', `/api/admin/skin/assessments/${a.id}/approve`, { sid: 'skin', body: { acknowledgeEscalation: true } })).status, 403)
+  assert.equal((await call('POST', `/api/admin/skin/assessments/${a.id}/approve`, { sid: 'doc', body: { acknowledgeEscalation: true } })).status, 403)
+  assert.equal((await call('POST', `/api/admin/skin/assessments/${a.id}/approve`, { sid: 'root' })).status, 400)
+  const ok = await call('POST', `/api/admin/skin/assessments/${a.id}/approve`, { sid: 'root', body: { acknowledgeEscalation: true } })
+  assert.equal(ok.status, 200)
+  assert.equal(ok.json.data.escalationRequired, true, 'safety flag survives approval')
 })
 
 test('concern edits are permission-checked and audited', async () => {

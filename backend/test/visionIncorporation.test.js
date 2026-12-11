@@ -98,7 +98,7 @@ test('a photo risk flag escalates the assessment for human review and removes pr
   assert.deepEqual(a.productMatches, [])
   assert.ok(a.safetyFlags.includes('image:changing_or_irregular_mole'))
   assert.ok(!/CATALOGUE SUGGESTIONS/.test(a.customerText))
-  await assert.rejects(() => assess.approve(a.id, 'admin:t'), (e) => e.status === 409)
+  await assert.rejects(() => assess.approve(a.id, 'admin:t'), (e) => e.status === 400) // needs acknowledgement
 })
 
 test('image analysis on an existing approved assessment: warning signs escalate and withdraw the approval', async () => {

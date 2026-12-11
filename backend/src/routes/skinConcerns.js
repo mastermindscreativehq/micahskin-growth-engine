@@ -84,19 +84,11 @@ adminRouter.delete('/leads/:leadId/concerns/:slug', needs('skin:edit'), wrap(asy
 }))
 
 // ── Assessment review queue ──────────────────────────────────────────────────
-// Approving a case that carries an escalation is a clinical decision: only roles that may clear escalations.
-const assertCanApprove = async (req) => {
-  const a = await assessSvc.getAssessment(req.params.id)
-  if (a.escalationRequired && !adminAuth.can(req.admin.role, 'skin:clear_escalation')) {
-    const e = new Error('Only a Clinical Reviewer or Super Admin can approve a case with medical escalation flags')
-    e.status = 403
-    throw e
-  }
-}
+// Approval is Super Admin only (skin:approve). An escalated case needs the acknowledgement flag; no separate clinical sign-off.
 adminRouter.get('/assessments', needs('skin:view'), wrap((req) => assessSvc.listAssessments({ status: req.query.status, leadId: req.query.leadId, take: req.query.take, skip: req.query.skip })))
 adminRouter.get('/assessments/:id', needs('skin:view'), wrap((req) => assessSvc.getReviewDetail(req.params.id)))
 adminRouter.patch('/assessments/:id', needs('skin:edit_assessment'), wrap((req) => assessSvc.editAssessment(req.params.id, actorOf(req), req.body || {})))
-adminRouter.post('/assessments/:id/approve', needs('skin:approve'), wrap(async (req) => { await assertCanApprove(req); return assessSvc.approve(req.params.id, actorOf(req)) }))
+adminRouter.post('/assessments/:id/approve', needs('skin:approve'), wrap((req) => assessSvc.approve(req.params.id, actorOf(req), { acknowledgeEscalation: req.body?.acknowledgeEscalation === true })))
 adminRouter.post('/assessments/:id/reject', needs('skin:reject'), wrap((req) => assessSvc.reject(req.params.id, actorOf(req), req.body?.reason)))
 adminRouter.post('/assessments/:id/escalate', needs('skin:escalate'), wrap((req) => assessSvc.escalate(req.params.id, actorOf(req), req.body?.reason)))
 adminRouter.post('/assessments/:id/return-to-review', needs('skin:edit'), wrap(async (req) => {
@@ -108,9 +100,9 @@ adminRouter.post('/assessments/:id/return-to-review', needs('skin:edit'), wrap(a
   }
   return assessSvc.returnToReview(req.params.id, actorOf(req), req.body?.note)
 }))
-// Retry the admin Telegram review alert (never approves anything).
 adminRouter.post('/assessments/:id/clinical-note', needs('skin:clinical_notes'), wrap((req) => assessSvc.addClinicalNote(req.params.id, actorOf(req), req.body?.note)))
-adminRouter.post('/assessments/:id/notify-review', needs('skin:clinical_notes'), wrap((req) => assessSvc.retryReviewNotification(req.params.id)))
+// Retry the Super Admin Telegram review alert (never approves anything).
+adminRouter.post('/assessments/:id/notify-review', needs('skin:approve'), wrap((req) => assessSvc.retryReviewNotification(req.params.id)))
 adminRouter.post('/assessments/:id/request-info', needs('skin:request_info'), wrap((req) => assessSvc.requestInformation(req.params.id, actorOf(req), req.body?.message, { channel: req.body?.channel })))
 adminRouter.post('/assessments/:id/send', needs('skin:send'), wrap((req) => assessSvc.sendAssessment(req.params.id, actorOf(req), { channel: req.body?.channel })))
 adminRouter.post('/assessments/:id/analyze-images', needs('skin:analyze_images'), wrap(async (req) => {

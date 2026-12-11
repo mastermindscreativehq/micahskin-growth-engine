@@ -442,14 +442,14 @@ export function availableActions(a, perms = []) {
   const has = (p) => perms.includes(p)
   return {
     edit: OPEN.includes(a.status) && has('skin:edit_assessment'),
-    approve: a.status === 'pending_review' && has('skin:approve') && (!a.escalationRequired || has('skin:clear_escalation')),
+    approve: ['pending_review', 'escalated'].includes(a.status) && has('skin:approve'),
     reject: OPEN.includes(a.status) && has('skin:reject'),
     escalate: ['pending_review', 'needs_information', 'approved', 'escalated'].includes(a.status) && has('skin:escalate'),
     clinicalNote: OPEN.includes(a.status) && has('skin:clinical_notes'),
     returnToReview: (a.status === 'needs_information' && has('skin:edit')) || (a.status === 'escalated' && has('skin:clear_escalation')),
-    requestInfo: ['pending_review', 'needs_information'].includes(a.status) && has('skin:request_info'),
+    requestInfo: ['pending_review', 'needs_information', 'escalated'].includes(a.status) && has('skin:request_info'),
     send: a.status === 'approved' && has('skin:send'),
-    notify: ['pending_review', 'escalated'].includes(a.status) && has('skin:clinical_notes'),
+    notify: ['pending_review', 'escalated'].includes(a.status) && has('skin:approve'),
     analyzeImages: OPEN.includes(a.status) && has('skin:analyze_images'),
   }
 }
@@ -500,6 +500,7 @@ export function ReviewDrawerView({
   const supplements = Array.isArray(r.supplements) ? r.supplements : []
   const escReason = [...(a.events || [])].reverse().find((e) => ['escalated', 'escalated_further'].includes(e.action) && e.meta?.reason)?.meta?.reason || (r.escalation?.messages || [])[0] || ''
   const [clinNote, setClinNote] = useState('')
+  const [ack, setAck] = useState(false)
 
   return (
     <div className="space-y-4 rounded-lg border border-gray-300 bg-white p-4 text-sm" data-testid="review-drawer">
@@ -518,8 +519,8 @@ export function ReviewDrawerView({
         <div className="rounded bg-red-50 p-2 text-xs text-red-800" role="alert">
           <strong>Requires clinical review — escalated.</strong> Possible warning signs: {(a.safetyFlags || []).map(label).join(', ')}. No product recommendations are attached; do not convert this case into a sales message.
           {escReason && <span> <strong>Reason:</strong> {escReason}.</span>}
-          {!can.returnToReview && a.status === 'escalated' && <span> Only a Clinical Reviewer or Super Admin can clear this escalation.</span>}
-          {can.returnToReview && a.status === 'escalated' && <span> Clearing needs a documented reason and returns the case to Super Admin approval — it does not approve or send anything.</span>}
+          {can.returnToReview && a.status === 'escalated' && <span> Submitting findings needs a documented outcome and hands the case to the Super Admin — it does not approve or send anything.</span>}
+          {can.approve && <span> The escalation flags and reviewer notes stay on the record after approval.</span>}
         </div>
       )}
       {supplements.length > 0 && (
@@ -602,13 +603,19 @@ export function ReviewDrawerView({
 
       <div className="space-y-2 border-t border-gray-100 pt-3">
         {(can.reject || can.escalate || can.returnToReview) && (
-          <input className="form-input text-xs" placeholder="Reason / note (required to clear an escalation; used for reject & escalate)" value={reason} onChange={(e) => setReason(e.target.value)} />
+          <input className="form-input text-xs" placeholder="Reason / note (required to submit findings; used for reject & escalate)" value={reason} onChange={(e) => setReason(e.target.value)} />
+        )}
+        {can.approve && a.escalationRequired && (
+          <label className="flex items-start gap-2 text-xs text-red-800">
+            <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} />
+            I have reviewed the escalation flags and any clinical reviewer findings in the history below (AI assessment, not a confirmed medical diagnosis).
+          </label>
         )}
         <div className="flex flex-wrap gap-2">
-          {can.approve && <button className={`${btn} border-green-600 text-green-700`} disabled={busy || dirty} onClick={() => onAction('approve')}>Approve Diagnosis</button>}
+          {can.approve && <button className={`${btn} border-green-600 text-green-700`} disabled={busy || dirty || (a.escalationRequired && !ack)} onClick={() => onAction('approve', { acknowledgeEscalation: ack })}>Approve Diagnosis</button>}
           {can.reject && <button className={`${btn} border-gray-400`} disabled={busy} onClick={() => onAction('reject', { reason })}>Reject Diagnosis</button>}
           {can.escalate && <button className={`${btn} border-red-500 text-red-700`} disabled={busy} onClick={() => onAction('escalate', { reason })}>{a.status === 'escalated' ? 'Escalate further (reason required)' : 'Escalate for clinical review'}</button>}
-          {can.returnToReview && <button className={`${btn} border-amber-500 text-amber-800`} disabled={busy} onClick={() => onAction('return-to-review', { note: reason })}>{a.status === 'escalated' ? 'Clear escalation → review' : 'Return to review'}</button>}
+          {can.returnToReview && <button className={`${btn} border-amber-500 text-amber-800`} disabled={busy} onClick={() => onAction('return-to-review', { note: reason })}>{a.status === 'escalated' ? 'Submit findings to Super Admin' : 'Return to review'}</button>}
         </div>
 
         {can.notify && (a.deliveries || []).filter((x) => x.kind === 'review_notification').at(-1)?.status === 'failed' && (

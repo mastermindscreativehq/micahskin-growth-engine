@@ -1,14 +1,13 @@
 'use strict'
 
-// Clinical Reviewer workflow with REAL role accounts over HTTP: queue visibility, notes, clearance, further escalation,
-// escalation alerts. Fake DB; Telegram stubbed (nothing leaves the process).
+// Clinical Reviewer workflow with REAL role accounts over HTTP: queue visibility, notes, findings returned to Super Admin,
+// Super Admin final approval of escalated cases. Fake DB; Telegram stubbed (nothing leaves the process).
 const { test, before, after } = require('node:test')
 const assert = require('node:assert/strict')
 const { setup } = require('./helpers/setup')
 
 const env = setup()
 process.env.FRONTEND_URL = 'https://crm.example.test'
-process.env.TELEGRAM_CLINICAL_CHAT_ID = 'clinical-chat'
 require.cache[require.resolve('../src/services/monetizationScoringService.js')] = {
   id: 'm', filename: 'm', loaded: true, exports: { scoreLeadMonetization: async () => {} },
 }
@@ -57,18 +56,13 @@ before(async () => {
 after(() => server.close())
 
 let esc // the escalated assessment under test
-test('an escalated assessment alerts the clinical chat once, with reason and a link to the case, and no assessment text', async () => {
+test('an escalated assessment alerts the Super Admin chat only (no clinical chat), once, without assessment text', async () => {
   env.prisma.lead.rows.push({ id: 'c1', fullName: 'Ada Lovelace', message: 'a mole that changed and a sore that will not heal for months', telegramChatId: '9', telegramSkinType: 'dry', imageUploadStatus: 'skipped', imageUploadCount: 0, status: 'new' })
   esc = (await assess.createFromLeadIntake('c1')).assessment
   assert.equal(esc.status, 'escalated')
   assert.equal(env.sent.admin.length, 1)
-  const m = env.sent.admin[0]
-  assert.equal(m.chatId, 'clinical-chat')
-  assert.match(m.text, /Escalated — clinical review required/)
-  assert.match(m.text, /Escalation reason:.*mole/)
-  assert.match(m.text, /https:\/\/crm\.example\.test\/admin\?assessment=/)
-  assert.ok(m.text.includes(esc.id) && m.text.includes('c1') && m.text.includes('Ada Lovelace'))
-  assert.ok(!m.text.includes(esc.customerText.slice(0, 80)))
+  assert.equal(env.sent.admin[0].chatId, undefined, 'default admin chat')
+  assert.ok(!env.sent.admin[0].text.includes(esc.customerText.slice(0, 80)))
   await assess.sweepReviewNotifications()
   assert.equal(env.sent.admin.length, 1, 'no duplicate')
   assert.equal(customerMsgs(), 0)
@@ -112,7 +106,7 @@ test('escalating further needs a reason, keeps the case escalated, and re-alerts
   assert.match(env.sent.admin.at(-1).text, /Urgent referral advised/)
 })
 
-test('clearing needs a documented reason and ONLY returns the case to Super Admin review: no approval, no delivery', async () => {
+test('reviewer returns documented findings to Super Admin: no approval, no delivery, no extra alert', async () => {
   assert.equal((await call('POST', A(esc.id, 'return-to-review'), { sid: 'skin', body: { note: 'fine' } })).status, 403)
   assert.equal((await call('POST', A(esc.id, 'return-to-review'), { sid: 'doc', body: {} })).status, 400)
   assert.equal(row(esc.id).status, 'escalated')
@@ -121,44 +115,48 @@ test('clearing needs a documented reason and ONLY returns the case to Super Admi
   const a = row(esc.id)
   assert.equal(a.status, 'pending_review')
   assert.equal(a.approvedVersion, null)
-  assert.equal(a.escalationRequired, true, 'the clinical gate stays on')
+  assert.equal(a.escalationRequired, true, 'the safety flag stays on')
   const ev = events(esc.id).find((e) => e.action === 'returned_to_review')
   assert.match(ev.meta.note, /benign pattern/)
   assert.match(ev.actor, /^admin:.+:clinical_reviewer$/)
-  // Super Admin is told it is back for approval (admin chat, not the clinical chat)
-  assert.equal(env.sent.admin.length, before + 1)
-  assert.match(env.sent.admin.at(-1).text, /Clinical review complete — awaiting Super Admin approval/)
-  assert.notEqual(env.sent.admin.at(-1).chatId, 'clinical-chat')
-  // clearing delivered nothing, and neither the reviewer nor the skincare admin can approve or send
+  assert.equal(env.sent.admin.length, before, 'no clinical-complete alert')
   assert.equal(customerMsgs(), 0)
-  for (const sid of ['doc', 'skin']) assert.equal((await call('POST', A(esc.id, 'approve'), { sid })).status, 403)
+  for (const sid of ['doc', 'skin']) assert.equal((await call('POST', A(esc.id, 'approve'), { sid, body: { acknowledgeEscalation: true } })).status, 403)
   assert.equal((await call('POST', A(esc.id, 'send'), { sid: 'doc' })).status, 403)
   assert.equal(await assess.processApprovedDeliveries(), 0)
   assert.equal(customerMsgs(), 0)
 })
 
-test('only the Super Admin approves the returned case; a flagged case is then never auto-delivered', async () => {
-  assert.equal((await call('POST', A(esc.id, 'approve'), { sid: 'root' })).status, 200)
+test('Super Admin approves a returned case only after acknowledging; audit records reviewer, acknowledgement and version', async () => {
+  assert.equal((await call('POST', A(esc.id, 'approve'), { sid: 'root' })).status, 400)
+  assert.equal((await call('POST', A(esc.id, 'approve'), { sid: 'root', body: { acknowledgeEscalation: true } })).status, 200)
   assert.equal(row(esc.id).approvedVersion, row(esc.id).version)
-  assert.equal(await assess.processApprovedDeliveries(), 0)
+  assert.equal(row(esc.id).escalationRequired, true)
+  assert.ok(row(esc.id).safetyFlags.length > 0, 'warnings not erased')
+  const ev = events(esc.id).find((e) => e.action === 'approved')
+  assert.equal(ev.meta.escalationAcknowledged, true)
+  assert.ok(ev.meta.clinicalReviewers.some((x) => /:clinical_reviewer$/.test(x)))
+  assert.match(ev.actor, /:super_admin$/)
+  assert.equal(await assess.processApprovedDeliveries(), 0, 'flagged case is never auto-delivered')
   assert.equal(customerMsgs(), 0)
 })
 
-test('a failed escalation alert never hides or clears the case; it can be retried by the reviewer', async () => {
-  env.behaviour.admin = { success: false }
+test('Super Admin can approve a still-escalated case directly (no clinical sign-off required), and reject / request info', async () => {
   env.prisma.lead.rows.push({ id: 'c2', fullName: 'Grace', message: 'new lump that is growing and bleeding', telegramChatId: '8', telegramSkinType: 'dry', imageUploadStatus: 'skipped', imageUploadCount: 0, status: 'new' })
   const e2 = (await assess.createFromLeadIntake('c2')).assessment
   assert.equal(e2.status, 'escalated')
-  assert.equal(env.prisma.skinAssessmentDelivery.rows.find((d) => d.assessmentId === e2.id && d.kind === 'review_notification').status, 'failed')
-  const list = await call('GET', '/api/admin/skin/assessments?status=escalated', { sid: 'doc' })
-  assert.ok(list.json.data.some((x) => x.id === e2.id), 'still visible in the clinical queue')
-  assert.equal(row(e2.id).status, 'escalated')
-  env.behaviour.admin = { success: true }
-  const n = env.sent.admin.length
-  assert.equal((await call('POST', A(e2.id, 'notify-review'), { sid: 'doc' })).json.data.status, 'sent')
-  assert.equal(env.sent.admin.length, n + 1)
-  assert.equal(env.sent.admin.at(-1).chatId, 'clinical-chat')
-  assert.equal((await call('POST', A(e2.id, 'notify-review'), { sid: 'doc' })).json.data.status, 'already_sent')
-  assert.equal(row(e2.id).status, 'escalated')
-  assert.equal((await call('POST', A(e2.id, 'notify-review'), { sid: 'skin' })).status, 403)
+  assert.equal((await call('POST', A(e2.id, 'request-info'), { sid: 'root', body: { message: 'Please send a clearer photo' } })).status, 200)
+  assert.equal(row(e2.id).status, 'escalated', 'stays in the reviewer queue')
+  assert.equal((await call('POST', A(e2.id, 'approve'), { sid: 'root', body: { acknowledgeEscalation: true } })).status, 200)
+  assert.equal(row(e2.id).status, 'approved')
+  env.prisma.lead.rows.push({ id: 'c3', fullName: 'Hopper', message: 'new lump that is growing and bleeding', telegramChatId: '7', telegramSkinType: 'dry', imageUploadStatus: 'skipped', imageUploadCount: 0, status: 'new' })
+  const e3 = (await assess.createFromLeadIntake('c3')).assessment
+  assert.equal((await call('POST', A(e3.id, 'reject'), { sid: 'root', body: { reason: 'needs referral' } })).status, 200)
+})
+
+test('the alert retry is Super Admin only', async () => {
+  env.prisma.lead.rows.push({ id: 'c4', fullName: 'Katherine', message: 'new lump that is growing and bleeding', telegramChatId: '6', telegramSkinType: 'dry', imageUploadStatus: 'skipped', imageUploadCount: 0, status: 'new' })
+  const e4 = (await assess.createFromLeadIntake('c4')).assessment
+  for (const sid of ['doc', 'skin']) assert.equal((await call('POST', A(e4.id, 'notify-review'), { sid })).status, 403)
+  assert.equal((await call('POST', A(e4.id, 'notify-review'), { sid: 'root' })).json.data.status, 'already_sent')
 })

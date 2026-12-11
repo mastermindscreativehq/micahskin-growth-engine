@@ -6,8 +6,8 @@
  * Roles
  *   super_admin      everything, including user management
  *   skincare_admin   CRM + skin review operations incl. sending approved reports
- *   clinical_reviewer  skin review only: edits/approves/escalates and is the only non-super role that
- *                      may clear an escalation; cannot send to customers or open the wider CRM
+ *   clinical_reviewer  skin review only: reads escalated cases, adds notes and returns findings to Super Admin;
+ *                      cannot approve or send to customers, or open the wider CRM
  *
  * A session created before individual accounts existed (shared ADMIN_PASSWORD, no admin object)
  * is treated as a "legacy" super admin so deploying this change does not log anyone out.
@@ -27,7 +27,7 @@ const PERMISSIONS = {
   'skin:reject': ALL,
   'skin:escalate': ALL,
   'skin:request_info': ALL,
-  'skin:clear_escalation': ['super_admin', 'clinical_reviewer'],
+  'skin:clear_escalation': ['super_admin', 'clinical_reviewer'], // return documented findings to Super Admin review (not approval)
   'skin:clinical_notes': ['super_admin', 'clinical_reviewer'], // clinical review notes + escalation alert retry
   'skin:send': ['super_admin', 'skincare_admin'],
   'skin:analyze_images': ALL,

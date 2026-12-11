@@ -65,8 +65,8 @@ test('route: photo risk flags escalate a pending assessment and strip products',
   assert.deepEqual(a.productMatches, [])
   assert.ok(!/CATALOGUE SUGGESTIONS|Foo cream/.test(a.customerText))
   assert.ok(a.safetyFlags.includes('image:changing_or_irregular_mole'))
-  // ordinary approval path is closed
-  assert.equal((await post(`/api/admin/skin/assessments/${id}/approve`)).status, 409)
+  // approval needs the Super Admin's explicit acknowledgement of the escalation
+  assert.equal((await post(`/api/admin/skin/assessments/${id}/approve`)).status, 400)
   assert.equal(row(id).status, 'escalated')
 })
 

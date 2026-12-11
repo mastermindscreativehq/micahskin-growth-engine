@@ -107,7 +107,7 @@ test('red flags escalate an APPROVED assessment, clear the approval and block se
   assert.equal(row.status, 'escalated')
   assert.equal(row.approvedVersion, null)
   await assert.rejects(() => assess.sendAssessment(a.id, 'admin:t'), (e) => e.status === 409)
-  await assert.rejects(() => assess.approve(a.id, 'admin:t'), (e) => e.status === 409)
+  await assert.rejects(() => assess.approve(a.id, 'admin:t'), (e) => e.status === 400) // needs acknowledgement
   assert.equal(env.sent.telegram.length, before)
 })
 
