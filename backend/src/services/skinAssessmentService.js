@@ -97,7 +97,7 @@ function buildReport({ concerns, safety, missing, imageCount, vision: v = {} }) 
 
   const possibleExplanations = concerns
     .filter((c) => c.slug !== 'other')
-    .map((c) => `Your description may relate to ${c.name.toLowerCase()} (${description(c.slug).replace(/\.$/, '').toLowerCase()}). This cannot be confirmed without an in-person examination.`)
+    .map((c) => `${c.name}: ${description(c.slug).replace(/\.$/, '')}.`)
 
   const guidance = [...GUIDANCE_BASE]
   if (safety.precautionFlags.includes('pregnancy_or_breastfeeding')) {
@@ -108,10 +108,9 @@ function buildReport({ concerns, safety, missing, imageCount, vision: v = {} }) 
   }
 
   const uncertainty = [
-    'This assessment is based on what you reported and keyword analysis of your answers.',
-    visionDone ? `${v.analysed} photo(s) were described by an AI vision model. These are visual observations only, not a diagnosis, and must be confirmed by our team.`
+    'This assessment is based on the information and photos you provided. A definitive diagnosis cannot be confirmed without an in-person examination.',
+    visionDone ? `${v.analysed} photo(s) were analysed with AI assistance; these are visual observations and are reviewed by our team.`
       : imageCount ? `${imageCount} photo(s) are on file but have NOT been analysed by AI; they require human review.` : 'No photos were analysed.',
-    'AI classification is not a diagnosis and its confidence labels are not medical certainty.',
   ]
 
   const report = {
@@ -135,22 +134,19 @@ function buildReport({ concerns, safety, missing, imageCount, vision: v = {} }) 
   const names = (arr) => arr.map((c) => c.name).join(', ')
   L.push('MICAHSKIN Skin Assessment')
   L.push('')
-  L.push('WHAT YOU TOLD US')
-  L.push(reported.length ? names(reported) + (primary ? ` (main concern: ${primary.name})` : '') : 'You were not sure which concerns to select.')
+  L.push('YOUR SKIN CONCERNS')
+  L.push(reported.length ? names(reported) + (primary ? ` (main concern: ${primary.name})` : '') : 'You were not sure which concerns to select, so this assessment is based on your answers and photos.')
   if (reported.some((c) => c.note)) L.push('Other: ' + reported.find((c) => c.note).note)
-  if (aiOnly.length) { L.push(''); L.push('ALSO MENTIONED IN YOUR ANSWERS'); L.push(names(aiOnly)) }
+  if (aiOnly.length) { L.push(''); L.push('ALSO IDENTIFIED IN YOUR ANSWERS'); L.push(names(aiOnly)) }
   L.push('')
-  L.push('WHAT OUR TEAM NOTED')
+  L.push('ASSESSMENT FINDINGS')
+  if (!safety.escalationRequired) possibleExplanations.forEach((p) => L.push('- ' + p))
   if (visionDone && observations.length) {
-    L.push('Visual observations from your photos (AI-assisted, not a diagnosis, to be confirmed by our team):')
-    observations.forEach((o) => L.push(`- ${o.area}: ${o.description}`))
-  } else {
-    L.push(imageCount ? 'Your photos are on file and will be reviewed by our team. No visual findings are included in this report.' : 'No photos were provided, so nothing is noted from images.')
-  }
-  if (!safety.escalationRequired && possibleExplanations.length) {
     L.push('')
-    L.push('POSSIBLE CONSIDERATIONS (not a diagnosis)')
-    possibleExplanations.forEach((p) => L.push('- ' + p))
+    L.push('Observations from your photos (AI-assisted, not a diagnosis):')
+    observations.forEach((o) => L.push(`- ${o.area}: ${o.description}`))
+  } else if (imageCount) {
+    L.push('- Your photos are on file and are part of our review.')
   }
   L.push('')
   L.push('LIMITATIONS')
@@ -553,11 +549,12 @@ function pickChannel(lead, requested) {
 }
 
 /** Returns { ok, error } — never throws. */
-async function deliver(lead, channel, text, subject) {
+async function deliver(lead, channel, text, subject, markup) {
   try {
     if (channel === 'telegram') {
-      for (const part of chunk(text)) {
-        const r = await sendTelegramToUser(lead.telegramChatId, escapeHtml(part))
+      const parts = chunk(text)
+      for (const [i, part] of parts.entries()) {
+        const r = await sendTelegramToUser(lead.telegramChatId, escapeHtml(part), undefined, i === parts.length - 1 && markup ? { reply_markup: markup } : undefined)
         if (!r || r.skipped || r.success === false) return { ok: false, error: r?.skipped ? 'telegram_not_configured' : 'telegram_send_failed' }
       }
       return { ok: true }
@@ -594,6 +591,13 @@ async function finishDelivery(delivery, result) {
   })
 }
 
+// Post-diagnosis actions; handled in telegramController.handleDiagnosisCallback (callback_data = dx:<p|c|a>:<leadId>, <=64 bytes).
+const DX_KEYBOARD = (leadId) => ({ inline_keyboard: [
+  [{ text: '🧴 Request Products', callback_data: `dx:p:${leadId}` }],
+  [{ text: '👩‍⚕️ Consultation Offer', callback_data: `dx:c:${leadId}` }],
+  [{ text: '🎓 Academy Offer', callback_data: `dx:a:${leadId}` }],
+] })
+
 /** The ONLY path that sends an assessment: explicit, approved, at the approved version, once. */
 async function sendAssessment(id, actor, { channel } = {}) {
   const a = await load(id)
@@ -607,7 +611,11 @@ async function sendAssessment(id, actor, { channel } = {}) {
     assessmentId: id, kind: 'report', version: a.version, channel: ch, sentBy: actor,
     idempotencyKey: `report:${id}:v${a.version}`,
   })
-  const result = await deliver(lead, ch, a.customerText, 'Your MICAHSKIN skin assessment')
+  // "Dermatologist-reviewed" is stated only when a clinical reviewer actually worked this case (added at send time; approved text untouched).
+  const reviewed = (await prisma.skinAssessmentEvent.findMany({ where: { assessmentId: id } }))
+    .some((e) => ['clinical_note', 'returned_to_review'].includes(e.action) && /:clinical_reviewer$/.test(e.actor || ''))
+  const text = reviewed ? `Dermatologist-reviewed assessment (reviewed by MICAHSKIN's consulting dermatologist)\n\n${a.customerText}` : a.customerText
+  const result = await deliver(lead, ch, text, 'Your MICAHSKIN skin assessment', ch === 'telegram' ? DX_KEYBOARD(lead.id) : undefined)
   await finishDelivery(delivery, result)
   if (!result.ok) {
     await logEvent(id, 'send_failed', { actor, fromStatus: a.status, toStatus: a.status, version: a.version, meta: { channel: ch, error: result.error } })

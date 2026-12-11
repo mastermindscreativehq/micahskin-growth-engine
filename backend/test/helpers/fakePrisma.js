@@ -16,6 +16,7 @@ function matches(row, where = {}) {
       if ('in' in v) return v.in.includes(row[k])
       if ('hasSome' in v) return (row[k] || []).some((x) => v.hasSome.includes(x))
       if ('not' in v) return row[k] !== v.not
+      if ('gte' in v) return row[k] >= v.gte
       return true
     }
     return row[k] === v
@@ -93,6 +94,8 @@ function createFakePrisma() {
     skinAssessmentEvent: table('event'),
     skinAssessmentDelivery: table('delivery', { uniques: [['idempotencyKey']], defaults: () => ({ error: null, sentAt: null, message: null }) }),
     lead: table('lead'),
+    messageLog: table('messageLog'),
+    flowEventLog: table('flowEventLog'),
     deepConsultation: table('consult'),
     leadSkinImage: table('image'),
     adminUser: table('adminUser', { uniques: [['email']], defaults: () => ({ isActive: true, lastLoginAt: null }) }),

@@ -17,7 +17,7 @@ function setup() {
   const behaviour = { telegram: { success: true }, email: { success: true }, whatsapp: { success: true }, admin: { success: true } }
   stub('lib/prisma.js', prisma)
   stub('services/telegramService.js', {
-    sendTelegramToUser: async (chatId, text) => { sent.telegram.push({ chatId, text }); return behaviour.telegram },
+    sendTelegramToUser: async (chatId, text, token, extra) => { sent.telegram.push({ chatId, text, extra }); return behaviour.telegram },
     sendTelegramMessage: async (text, chatId) => { sent.admin.push({ text, chatId }); return behaviour.admin },
   })
   stub('services/emailService.js', { sendEmail: async (a) => { sent.email.push(a); return behaviour.email } })

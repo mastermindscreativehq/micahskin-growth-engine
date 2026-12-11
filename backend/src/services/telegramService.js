@@ -157,7 +157,7 @@ function buildAcademyTelegramStartLink(registrationId) {
  * @param {string|number} chatId - The target Telegram chat ID
  * @param {string} text - HTML-formatted message text
  */
-async function sendTelegramToUser(chatId, text, token) {
+async function sendTelegramToUser(chatId, text, token, extra) {
   const resolvedToken = token || TELEGRAM_LEAD_BOT_TOKEN
   if (!resolvedToken) {
     console.warn('[Telegram] sendTelegramToUser: bot token missing — skipping send to chatId=' + chatId)
@@ -173,7 +173,7 @@ async function sendTelegramToUser(chatId, text, token) {
     const response = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'HTML' }),
+      body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'HTML', ...extra }),
     })
     const data = await response.json()
     if (!response.ok) {

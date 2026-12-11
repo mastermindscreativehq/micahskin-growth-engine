@@ -53,6 +53,7 @@ async function handleLeadWebhook(req, res) {
 
   try {
     const update = req.body
+    if (update?.callback_query) return await handleDiagnosisCallback(update.callback_query)
     const message = update?.message
 
     if (!message) return
@@ -244,16 +245,7 @@ async function handleLeadWebhook(req, res) {
       {
         const upper = text.trim().toUpperCase()
         if (upper === 'HUMAN CONSULT' || upper === 'PRIVATE CONSULT') {
-          const reply = buildConsultInterestReply(lead)
-          await sendTelegramToUser(chatId, reply, LEAD_BOT_TOKEN)
-            .catch(err => console.error('[LeadWebhook] human consult offer failed:', err.message))
-          await updateConversationState(lead.id, {
-            conversationMode:    'consult_active',
-            lastUserIntent:      'human_consult_request',
-            lastBotIntent:       'human_consult_offer',
-            lastMeaningfulBotAt: new Date(),
-            consultOfferCount:   { increment: 1 },
-          })
+          await handleHumanConsultRequest(lead, chatId)
           return
         }
       }
@@ -266,22 +258,7 @@ async function handleLeadWebhook(req, res) {
         return
       }
 
-      // ── Conversation Brain routes and responds ────────────────────────────
-      const brainIntent = classifyInboundIntent(text)
-      console.log(`[LeadWebhook] post-diagnosis route | leadId=${lead.id} intent=${brainIntent}`)
-      const reply = await handleInboundReply(lead, text)
-      if (reply) {
-        const sendResult = await sendTelegramToUser(chatId, reply, LEAD_BOT_TOKEN)
-        console.log(`[LeadWebhook] brain reply | leadId=${lead.id} success=${sendResult.success} skipped=${sendResult.skipped}`)
-      }
-
-      // Queue automatic conversion offer only for actionable buying signals.
-      if (!NO_CONVERSION_INTENTS.has(brainIntent)) {
-        const conversionIntent = classifyFollowUpIntent(text)
-        maybeTriggerAutomaticConversion(lead, conversionIntent).catch(err =>
-          console.error('[ConversionEngine] auto trigger error:', err.message)
-        )
-      }
+      await handleBrainReply(lead, text, chatId)
       return
     }
 
@@ -302,6 +279,95 @@ async function handleLeadWebhook(req, res) {
   } catch (err) {
     console.error('[Lead Webhook] Error processing update:', err.message, err.stack)
   }
+}
+
+// Shared by the typed keywords and the post-diagnosis inline buttons (single implementation).
+async function handleHumanConsultRequest(lead, chatId) {
+  const reply = buildConsultInterestReply(lead)
+  await sendTelegramToUser(chatId, reply, LEAD_BOT_TOKEN)
+    .catch(err => console.error('[LeadWebhook] human consult offer failed:', err.message))
+  await updateConversationState(lead.id, {
+    conversationMode:    'consult_active',
+    lastUserIntent:      'human_consult_request',
+    lastBotIntent:       'human_consult_offer',
+    lastMeaningfulBotAt: new Date(),
+    consultOfferCount:   { increment: 1 },
+  })
+}
+
+// Conversation Brain reply + automatic-conversion trigger (what ACADEMY / free text go through).
+async function handleBrainReply(lead, text, chatId) {
+  const brainIntent = classifyInboundIntent(text)
+  console.log(`[LeadWebhook] post-diagnosis route | leadId=${lead.id} intent=${brainIntent}`)
+  const reply = await handleInboundReply(lead, text)
+  if (reply) {
+    const sendResult = await sendTelegramToUser(chatId, reply, LEAD_BOT_TOKEN)
+    console.log(`[LeadWebhook] brain reply | leadId=${lead.id} success=${sendResult.success} skipped=${sendResult.skipped}`)
+  }
+
+  // Queue automatic conversion offer only for actionable buying signals.
+  if (!NO_CONVERSION_INTENTS.has(brainIntent)) {
+    const conversionIntent = classifyFollowUpIntent(text)
+    maybeTriggerAutomaticConversion(lead, conversionIntent).catch(err =>
+      console.error('[ConversionEngine] auto trigger error:', err.message)
+    )
+  }
+}
+
+// ── Post-diagnosis inline buttons ─────────────────────────────────────────────
+
+// Each button replays the equivalent typed keyword through the SAME handlers (dx:<p|c|a>:<leadId>).
+const DX_KEYWORD = { p: 'PRODUCT', c: 'HUMAN CONSULT', a: 'ACADEMY' }
+// Double-tap guard: in-memory (atomic per process) + recent FlowEventLog row (visible to other instances; check-then-insert, no unique key without a migration).
+const recentTaps = new Map()
+const TAP_WINDOW_MS = 60 * 1000
+
+async function answerCallback(id, text) {
+  if (!LEAD_BOT_TOKEN) return
+  await fetch(`https://api.telegram.org/bot${LEAD_BOT_TOKEN}/answerCallbackQuery`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ callback_query_id: id, ...(text ? { text } : {}) }),
+  }).catch(() => {})
+}
+
+async function handleDiagnosisCallback(cb) {
+  const [ns, kind, leadId] = String(cb.data || '').split(':')
+  const chatId = String(cb.message?.chat?.id || '')
+  if (ns !== 'dx' || !DX_KEYWORD[kind] || !leadId || !chatId) return answerCallback(cb.id)
+
+  const lead = await prisma.lead.findUnique({ where: { id: leadId } })
+  // Owner check + same gate as the keyword route (isPostDiagnosisLead) + Close Lead / Lock Academy respected.
+  if (!lead || lead.telegramChatId !== chatId || !isPostDiagnosisLead(lead) || lead.status === 'closed' ||
+      (kind === 'a' && lead.currentFlow === 'academy_locked')) {
+    return answerCallback(cb.id)
+  }
+  // Mid-way through delivery details the next text is the answer, exactly as for typed keywords.
+  if (DELIVERY_COLLECTION_STAGES.has(lead.telegramStage) || lead.telegramStage === 'awaiting_delivery_address') {
+    return answerCallback(cb.id, 'Please finish the delivery details first 🙏')
+  }
+  // Deep consult in progress: only PRODUCT leaves it (existing override); other keywords belong to the consult.
+  const inDeepConsult = lead.conversationMode === 'deep_consult_active'
+  if (inDeepConsult && kind !== 'p') return answerCallback(cb.id, 'Finish your consultation or type EXIT first')
+
+  const key = `${lead.id}:${kind}`
+  const last = recentTaps.get(key)
+  if (last && Date.now() - last < TAP_WINDOW_MS) return answerCallback(cb.id, 'Already sent above 👆')
+  recentTaps.set(key, Date.now())
+  if (recentTaps.size > 5000) recentTaps.clear()
+  const eventType = `dx_button_${kind}`
+  const seen = await prisma.flowEventLog.findFirst({ where: { leadId: lead.id, eventType, createdAt: { gte: new Date(Date.now() - TAP_WINDOW_MS) } } }).catch(() => null)
+  if (seen) return answerCallback(cb.id, 'Already sent above 👆')
+  await prisma.flowEventLog.create({ data: { leadId: lead.id, eventType, reason: 'customer tapped post-diagnosis button' } }).catch(() => {})
+  await answerCallback(cb.id)
+
+  const text = DX_KEYWORD[kind]
+  console.log(`[LeadWebhook] diagnosis button | leadId=${lead.id} -> ${text}`)
+  if (kind === 'p') {
+    if (inDeepConsult) await prisma.lead.update({ where: { id: lead.id }, data: { conversationMode: 'diagnosis_sent', currentFlow: 'diagnosis_sent' } })
+    return handleProductRequest(lead, chatId)
+  }
+  if (kind === 'c') return handleHumanConsultRequest(lead, chatId)
+  return handleBrainReply(lead, text, chatId)
 }
 
 // ── Academy webhook ───────────────────────────────────────────────────────────
