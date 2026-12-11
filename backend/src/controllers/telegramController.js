@@ -468,7 +468,7 @@ async function linkLead({ leadId, chatId, username, botToken }) {
     chatId,
     `Hi ${firstName}! \ud83c\udf3f You\u2019re now connected to <b>MICAHSKIN</b>.\n\n` +
     `We\u2019re gathering a few details so our team can guide you properly.\n\n` +
-    `<b>What skin concern would you like help with?</b>`,
+    `<b>What skin concerns would you like help with?</b> You can list more than one — the first is your main concern. Not sure? Just say "not sure".`,
     botToken
   )
 

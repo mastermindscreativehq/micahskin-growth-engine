@@ -6,6 +6,7 @@ import {
 import FunnelConversionPanel from './mce/FunnelConversionPanel.jsx'
 import WhatsAppClickPanel    from './mce/WhatsAppClickPanel.jsx'
 import TopObjectionsPanel    from './mce/TopObjectionsPanel.jsx'
+import { SkinConcernAnalyticsSection } from './DermatologyPanel.jsx'
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -894,6 +895,11 @@ export default function CommandCenterPanel() {
           </QueueCard>
         </div>
       </SectionBox>
+
+      {/* ── Skin Concern Analytics (Dermatology Intelligence) — loads its own data ── */}
+      <div className="rounded-xl border border-gray-200 bg-white p-5">
+        <SkinConcernAnalyticsSection />
+      </div>
 
       {/* ── 5. Lead Sources — TikTok Acquisition ── */}
       {leadSources !== undefined && (

@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { submitLead } from '../api/index.js'
+import { submitLead, fetchSkinConcernTaxonomy } from '../api/index.js'
 import PhoneInput, { combinePhone } from './PhoneInput.jsx'
 
 const SKIN_CONCERNS = [
@@ -9,8 +9,14 @@ const SKIN_CONCERNS = [
   { value: 'dry_skin', label: 'Dry Skin' },
   { value: 'hyperpigmentation', label: 'Hyperpigmentation' },
   { value: 'body_care', label: 'Body Care' },
-  { value: 'other', label: 'Other' },
+  { value: 'other', label: 'Other / not sure' },
 ]
+
+// The main-concern select (legacy values) maps onto the canonical taxonomy slug.
+const LEGACY_TO_SLUG = {
+  acne: 'acne', dark_spots: 'dark_spots', stretch_marks: 'stretch_marks', dry_skin: 'dryness',
+  hyperpigmentation: 'hyperpigmentation', other: 'other',
+}
 
 const PLATFORMS = ['TikTok', 'Instagram', 'Other']
 
@@ -31,6 +37,18 @@ export default function SkincareForm({ onSuccess, onBack, prefill = {} }) {
   const [telegramBotLink, setTelegramBotLink] = useState(null)
   const [showNoTelegramModal, setShowNoTelegramModal] = useState(false)
   const [showWarning, setShowWarning] = useState(false)
+  // Optional extra concerns (multi-select). The main concern above is always the primary one.
+  const [taxonomy, setTaxonomy] = useState([])
+  const [extraConcerns, setExtraConcerns] = useState([])
+  const [otherText, setOtherText] = useState('')
+
+  useEffect(() => {
+    fetchSkinConcernTaxonomy().then((r) => setTaxonomy(r.data || [])).catch(() => {}) // chips are optional
+  }, [])
+
+  const mainSlug = LEGACY_TO_SLUG[form.skinConcern] || null
+  const toggleExtra = (slug) =>
+    setExtraConcerns((prev) => (prev.includes(slug) ? prev.filter((s) => s !== slug) : [...prev, slug]))
 
   // Show delivery warning after 12 s if the user hasn't tapped Telegram yet
   useEffect(() => {
@@ -55,6 +73,9 @@ export default function SkincareForm({ onSuccess, onBack, prefill = {} }) {
         phone: combinePhone(form.countryKey, form.localPhone),
         sourcePlatform: form.sourcePlatform,
         skinConcern: form.skinConcern,
+        concernSlugs: [...new Set([...(mainSlug ? [mainSlug] : []), ...extraConcerns])],
+        primaryConcernSlug: mainSlug || undefined,
+        otherConcernText: otherText.trim() || undefined,
         message: form.message,
         sourceType: prefill.sourceType || undefined,
         handle: prefill.handle || undefined,
@@ -256,6 +277,48 @@ export default function SkincareForm({ onSuccess, onBack, prefill = {} }) {
               ))}
             </select>
           </div>
+
+          {taxonomy.length > 0 && (
+            <fieldset>
+              <legend className="form-label">Any other concerns? (optional — pick as many as apply)</legend>
+              <p className="mb-2 text-xs text-gray-500">
+                Your <strong>main concern</strong> above is treated as your primary one. You can change these any time before you submit.
+              </p>
+              <div className="max-h-48 space-y-2 overflow-y-auto rounded-lg border border-gray-200 p-3">
+                {taxonomy.map((cat) => (
+                  <div key={cat.slug}>
+                    <p className="text-xs font-semibold text-gray-500">{cat.name}</p>
+                    <div className="mt-1 flex flex-wrap gap-1.5">
+                      {cat.concerns.filter((c) => c.slug !== mainSlug).map((c) => (
+                        <button
+                          type="button"
+                          key={c.slug}
+                          aria-pressed={extraConcerns.includes(c.slug)}
+                          onClick={() => toggleExtra(c.slug)}
+                          className={`rounded-full border px-2.5 py-1 text-xs transition-colors ${
+                            extraConcerns.includes(c.slug)
+                              ? 'border-brand-500 bg-brand-50 text-brand-700'
+                              : 'border-gray-200 text-gray-600 hover:bg-gray-50'
+                          }`}
+                        >
+                          {c.name}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              {(mainSlug === 'other' || extraConcerns.includes('other')) && (
+                <input
+                  className="form-input mt-2"
+                  maxLength={200}
+                  placeholder="Briefly describe your other concern"
+                  value={otherText}
+                  onChange={(e) => setOtherText(e.target.value)}
+                />
+              )}
+            </fieldset>
+          )}
 
           <div>
             <label className="form-label" htmlFor="message">Tell us more about your skin *</label>

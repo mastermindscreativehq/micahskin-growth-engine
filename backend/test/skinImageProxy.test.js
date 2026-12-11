@@ -34,6 +34,7 @@ function pick(row, select) {
 }
 
 const fakePrisma = {
+  adminUser: { count: async () => 0 }, // bootstrap (shared-password) session: no individual admin exists
   leadSkinImage: {
     async findFirst({ where, select }) {
       const r = store.find((x) => x.id === where.id && x.leadId === where.leadId)

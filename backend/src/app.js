@@ -25,6 +25,8 @@ const contentIntelligenceRouter = require('./routes/contentIntelligence')
 const marketSignalsRouter = require('./routes/marketSignals')
 const funnelEventsRouter = require('./routes/funnelEvents')
 const bundlesRouter = require('./routes/bundles')
+const adminUsersRouter = require('./routes/adminUsers')
+const { publicRouter: skinConcernsPublicRouter, adminRouter: skinConcernsAdminRouter } = require('./routes/skinConcerns')
 
 const app = express()
 
@@ -216,6 +218,11 @@ app.use('/api/funnel', funnelEventsRouter)
 
 // Product bundles — public read, admin CRUD
 app.use('/api/bundles', bundlesRouter)
+
+// Dermatology Intelligence: public taxonomy + admin-only analytics/review/delivery
+app.use('/api/skin-concerns', skinConcernsPublicRouter)
+app.use('/api/admin/skin', skinConcernsAdminRouter)
+app.use('/api/admin/users', adminUsersRouter) // mounted before the generic /api/admin router
 
 // ─────────────────────────────────────────────────────────────
 // 404

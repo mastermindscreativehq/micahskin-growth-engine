@@ -1,0 +1,663 @@
+'use strict'
+
+/**
+ * Cosmetic skin assessment: build -> mandatory admin review -> explicit send.
+ *
+ * Invariants (see .claude/skills/micahskin-dermatology-intelligence):
+ *  - Nothing here sends to a customer except sendAssessment() / requestInformation().
+ *  - New assessments are saved as pending_review (or escalated when urgent signs found).
+ *  - Escalated cases carry no product matches and cannot be approved directly.
+ *  - Approval is an ADMIN review of a cosmetic report, never a clinician diagnosis.
+ *  - Every state change writes a skin_assessment_events row.
+ */
+
+const crypto = require('crypto')
+const prisma = require('../lib/prisma')
+const vision = require('./visionAnalysisService')
+const concernSvc = require('./skinConcernService')
+const { CONCERNS } = require('../config/skinConcernTaxonomy')
+const { screenSafety } = require('./skinSafetyService')
+const { matchCatalogueForAssessment } = require('./productMatchService')
+const { sendTelegramToUser } = require('./telegramService')
+const { sendEmail } = require('./emailService')
+const { sendWhatsAppText } = require('./whatsappService')
+
+class AssessmentError extends Error {
+  constructor(message, status = 400) {
+    super(message)
+    this.status = status
+  }
+}
+
+const STATUSES = ['draft', 'pending_review', 'needs_information', 'escalated', 'approved', 'rejected', 'sent']
+const TRANSITIONS = {
+  draft: ['pending_review', 'rejected'],
+  pending_review: ['approved', 'rejected', 'needs_information', 'escalated'],
+  needs_information: ['pending_review', 'rejected', 'escalated'],
+  escalated: ['pending_review', 'rejected'], // never directly to approved
+  approved: ['sent', 'pending_review', 'rejected', 'escalated'],
+  rejected: [],
+  sent: [],
+}
+const EDITABLE = ['draft', 'pending_review', 'needs_information', 'escalated', 'approved']
+
+const DISCLAIMER =
+  'This is a cosmetic skincare assessment reviewed by the MICAHSKIN team. It is not a medical diagnosis and does not replace an examination by a licensed doctor or dermatologist. If you are under treatment, keep following your clinician\'s advice.'
+
+const GUIDANCE_BASE = [
+  'Use a gentle cleanser, a moisturiser and a daily sunscreen.',
+  'Introduce only one new product at a time and patch test it first.',
+  'Avoid picking or scrubbing the affected areas.',
+  'If you are using prescribed treatment, keep following your doctor\'s advice and ask them before changing anything.',
+]
+
+const FOLLOW_UP = {
+  skin_type: 'What is your skin type (oily, dry, combination, normal)?',
+  duration: 'How long have you had these concerns, and are they getting better, worse or staying the same?',
+  routine: 'What products do you currently use morning and night?',
+  sensitivities: 'Do you have any known allergies, sensitivities or products that have irritated your skin?',
+  photos: 'Could you share clear, well-lit photos of the affected areas?',
+}
+
+// ── Build ─────────────────────────────────────────────────────────────────────
+
+function answerText(answers) {
+  return Object.values(answers && typeof answers === 'object' ? answers : {}).join(' \n ')
+}
+
+function findMissingInfo(lead, answers) {
+  const a = answers || {}
+  const missing = []
+  if (!lead.telegramSkinType && !/oily|dry|combination|normal|sensitive/i.test(a.stage_1 || '')) missing.push('skin_type')
+  if (!/day|week|month|year/i.test(a.stage_3 || '')) missing.push('duration')
+  if (!(a.stage_7 || '').trim()) missing.push('routine')
+  if (!lead.telegramSensitivity && !(a.stage_5 || '').trim()) missing.push('sensitivities')
+  if (lead.imageUploadStatus !== 'uploaded') missing.push('photos')
+  return missing
+}
+
+/** Pure: builds the structured report and the customer-facing text. */
+function buildReport({ concerns, safety, products, missing, imageCount, vision: v = {} }) {
+  const observations = Array.isArray(v.observations) ? v.observations : []
+  const visionDone = (v.analysed || 0) > 0
+  const primary = concerns.find((c) => c.isPrimary) || null
+  const secondary = concerns.filter((c) => !c.isPrimary)
+  const reported = concerns.filter((c) => c.sources.includes('customer_reported'))
+  const aiOnly = concerns.filter((c) => !c.sources.includes('customer_reported') && c.sources.includes('ai_detected'))
+  const description = (slug) => CONCERNS.find((c) => c.slug === slug)?.description || ''
+
+  const possibleExplanations = concerns
+    .filter((c) => c.slug !== 'other')
+    .map((c) => `Your description may relate to ${c.name.toLowerCase()} (${description(c.slug).replace(/\.$/, '').toLowerCase()}). This cannot be confirmed without an in-person examination.`)
+
+  const guidance = [...GUIDANCE_BASE]
+  if (safety.precautionFlags.includes('pregnancy_or_breastfeeding')) {
+    guidance.push('You mentioned pregnancy or breastfeeding: please check the safety of any active ingredient with your doctor first.')
+  }
+  if (safety.precautionFlags.includes('steroid_or_bleaching_misuse')) {
+    guidance.push('Please discuss any steroid or skin-lightening product use with a doctor or pharmacist.')
+  }
+
+  const uncertainty = [
+    'This assessment is based on what you reported and keyword analysis of your answers.',
+    visionDone ? `${v.analysed} photo(s) were described by an AI vision model. These are visual observations only, not a diagnosis, and must be confirmed by our team.`
+      : imageCount ? `${imageCount} photo(s) are on file but have NOT been analysed by AI; they require human review.` : 'No photos were analysed.',
+    'AI classification is not a diagnosis and its confidence labels are not medical certainty.',
+  ]
+
+  const report = {
+    reportedConcerns: reported.map((c) => ({ slug: c.slug, name: c.name, note: c.note })),
+    aiDetectedConcerns: aiOnly.map((c) => ({ slug: c.slug, name: c.name })),
+    aiObservedFeatures: observations, // only from the vision service, already sanitised; never invented
+    imageAnalysis: visionDone ? 'analysed_ai_requires_review' : imageCount ? 'photos_on_file_not_analysed' : 'no_photos',
+    primaryConcern: primary ? { slug: primary.slug, name: primary.name } : null,
+    secondaryConcerns: secondary.map((c) => ({ slug: c.slug, name: c.name })),
+    possibleExplanations,
+    uncertainty,
+    safetyFlags: [...safety.urgentFlags, ...safety.precautionFlags],
+    escalation: { required: safety.escalationRequired, clinicianReferralAdvised: safety.clinicianReferralAdvised, messages: safety.messages },
+    cosmeticGuidance: safety.escalationRequired ? [] : guidance,
+    productMatches: products.matches,
+    productNote: safety.escalationRequired
+      ? 'No product recommendation: medical evaluation is advised first.'
+      : products.matches.length ? null : 'No sufficiently verified catalogue product was found for these concerns.',
+    excludedProducts: products.excluded, // internal reasoning for the reviewer
+    missingInfo: missing,
+    followUpQuestions: missing.map((m) => FOLLOW_UP[m]).filter(Boolean),
+  }
+
+  const L = []
+  const names = (arr) => arr.map((c) => c.name).join(', ')
+  L.push('MICAHSKIN Skin Assessment')
+  L.push('')
+  L.push('WHAT YOU TOLD US')
+  L.push(reported.length ? names(reported) + (primary ? ` (main concern: ${primary.name})` : '') : 'You were not sure which concerns to select.')
+  if (reported.some((c) => c.note)) L.push('Other: ' + reported.find((c) => c.note).note)
+  if (aiOnly.length) { L.push(''); L.push('ALSO MENTIONED IN YOUR ANSWERS'); L.push(names(aiOnly)) }
+  L.push('')
+  L.push('WHAT OUR TEAM NOTED')
+  if (visionDone && observations.length) {
+    L.push('Visual observations from your photos (AI-assisted, not a diagnosis, to be confirmed by our team):')
+    observations.forEach((o) => L.push(`- ${o.area}: ${o.description}`))
+  } else {
+    L.push(imageCount ? 'Your photos are on file and will be reviewed by our team. No visual findings are included in this report.' : 'No photos were provided, so nothing is noted from images.')
+  }
+  if (!safety.escalationRequired && possibleExplanations.length) {
+    L.push('')
+    L.push('POSSIBLE CONSIDERATIONS (not a diagnosis)')
+    possibleExplanations.forEach((p) => L.push('- ' + p))
+  }
+  L.push('')
+  L.push('LIMITATIONS')
+  uncertainty.forEach((u) => L.push('- ' + u))
+  if (safety.escalationRequired || safety.clinicianReferralAdvised) {
+    L.push('')
+    L.push('MEDICAL ADVICE')
+    if (safety.escalationRequired) {
+      safety.messages.forEach((m) => L.push('- ' + m))
+      L.push('- Please arrange an in-person medical evaluation. We are not recommending products for these concerns.')
+    } else {
+      L.push('- Some concerns you mentioned are medical conditions. A doctor or dermatologist can evaluate and diagnose them; cosmetic products do not treat them.')
+    }
+  }
+  if (!safety.escalationRequired) {
+    L.push('')
+    L.push('GENERAL COSMETIC CARE')
+    guidance.forEach((g) => L.push('- ' + g))
+    if (products.matches.length) {
+      L.push('')
+      L.push('CATALOGUE SUGGESTIONS (cosmetic, listed ingredients only)')
+      for (const p of products.matches) {
+        L.push(`- ${p.productName} (${p.brand})` + (p.price != null ? ` — ${p.currency} ${p.price}` : ''))
+        L.push(`  Key ingredients: ${p.keyIngredients.join(', ')}`)
+        L.push(`  Relevant to: ${p.matchedConcerns.join(', ')}`)
+        L.push(`  Precautions: ${p.precautions.join('; ')}`)
+      }
+    }
+  }
+  if (report.followUpQuestions.length) {
+    L.push('')
+    L.push('TO IMPROVE THIS ASSESSMENT, PLEASE TELL US')
+    report.followUpQuestions.forEach((q) => L.push('- ' + q))
+  }
+  L.push('')
+  L.push(DISCLAIMER)
+  return { report, customerText: L.join('\n') }
+}
+
+async function logEvent(assessmentId, action, { actor = 'system', fromStatus = null, toStatus = null, version, meta = null }) {
+  return prisma.skinAssessmentEvent.create({ data: { assessmentId, action, actor, fromStatus, toStatus, version, meta } })
+}
+
+// An assessment that is still part of an open review workflow. Rejected and sent ones are history.
+const ACTIVE = ['draft', 'pending_review', 'needs_information', 'escalated', 'approved']
+const newestFirst = (x, y) => new Date(y.createdAt) - new Date(x.createdAt)
+
+/** Classify -> safety screen -> product match -> report. Pure of assessment writes. */
+async function compose(lead, answers) {
+  const leadId = lead.id
+  const text = [answerText(answers), lead.message || '', lead.telegramConcern || ''].join(' \n ')
+
+  await concernSvc.recordAiDetected(leadId, concernSvc.detectConcernsFromText(text))
+  let rows = await concernSvc.getLeadConcerns(leadId)
+  if (rows.length && !rows.some((r) => r.isPrimary)) {
+    // Prefer a customer-reported concern, otherwise the earliest AI-detected one. Admin can change it.
+    const pick = rows.find((r) => r.source === 'customer_reported') || rows[0]
+    await concernSvc.setPrimary(leadId, pick.concern.slug, { source: pick.source })
+    rows = await concernSvc.getLeadConcerns(leadId)
+  }
+  const concerns = concernSvc.summarizeConcerns(rows)
+
+  let safety = screenSafety(text, concerns)
+  // Photo analysis is best-effort and must never block assessment creation. A failed/disabled run is NOT "all clear".
+  let vis = { analysed: 0, observations: [], riskFlags: [] }
+  try { vis = await vision.analyzeLeadImages(leadId) } catch (err) { console.warn('[SkinAssessment] vision analysis skipped:', String(err.message).slice(0, 120)) }
+  if (vis.riskFlags.length) {
+    safety = {
+      ...safety,
+      escalationRequired: true, clinicianReferralAdvised: true,
+      urgentFlags: [...safety.urgentFlags, ...vis.riskFlags.map((f) => 'image:' + f)],
+      messages: [...safety.messages, 'Your photos show features that should be checked in person by a doctor or dermatologist.'],
+    }
+  }
+  const sensitive = /sensitiv|react|allerg/i.test((lead.telegramSensitivity || '') + ' ' + (answers.stage_5 || ''))
+  const products = safety.escalationRequired
+    ? { matches: [], excluded: [], reason: 'escalated' }
+    : await matchCatalogueForAssessment({
+      concerns, contextText: [answers.stage_4, answers.stage_5, lead.telegramSensitivity].filter(Boolean).join(' '),
+      precautionFlags: safety.precautionFlags, skinType: lead.telegramSkinType || '', sensitive,
+    })
+  const missing = findMissingInfo(lead, answers)
+  const { report, customerText } = buildReport({ concerns, safety, products, missing, imageCount: lead.imageUploadCount || 0, vision: vis })
+  return {
+    escalate: safety.escalationRequired,
+    fields: {
+      report, customerText, safetyFlags: report.safetyFlags, escalationRequired: safety.escalationRequired,
+      productMatches: products.matches, missingInfo: missing,
+    },
+  }
+}
+
+/**
+ * THE single creation path for website/Telegram intake and deep consultations.
+ * One active assessment per lead workflow, decided under a per-lead advisory lock:
+ *  - this consultation already has one            -> reuse it
+ *  - an active assessment exists                  -> reuse it; an intake-origin one is linked to the
+ *                                                    consultation and (if never edited) refreshed with the
+ *                                                    richer answers; new red flags escalate it
+ *  - only history (rejected / sent) exists        -> consultation: create a new one (history is kept);
+ *                                                    intake: reuse a sent one, create after rejection only
+ * Never contacts the customer. Returns { assessment, created }.
+ */
+async function ensureAssessment(lead, answers, consultationId) {
+  const composed = await compose(lead, answers)
+  let out
+  try {
+  out = await prisma.$transaction(async (tx) => {
+    // Advisory lock (not the lead row lock) so concern writes, which lock the lead row, cannot deadlock with this.
+    await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${'skin_assessment:' + lead.id}))::text AS locked`
+    const rows = (await tx.skinAssessment.findMany({ where: { leadId: lead.id } })).sort(newestFirst)
+    const mine = consultationId && rows.find((r) => r.consultationId === consultationId)
+    if (mine) return { assessment: mine, created: false, action: null }
+    const active = rows.find((r) => ACTIVE.includes(r.status))
+    if (active) {
+      if (consultationId && !active.consultationId) {
+        const untouched = active.version === 1 && !active.adminNotes && ['draft', 'pending_review', 'needs_information'].includes(active.status)
+        const data = { consultationId }
+        if (untouched) Object.assign(data, composed.fields, { version: active.version + 1 }, composed.escalate && active.status !== 'escalated' ? { status: 'escalated' } : {})
+        await tx.skinAssessment.updateMany({ where: { id: active.id, status: active.status, version: active.version }, data })
+        return { assessment: { ...active, ...data }, created: false, action: untouched ? 'refreshed' : 'linked', before: active }
+      }
+      return { assessment: active, created: false, action: consultationId ? 'incorporate' : null }
+    }
+    if (!consultationId && rows.some((r) => r.status === 'sent')) return { assessment: rows.find((r) => r.status === 'sent'), created: false, action: null }
+    const status = composed.escalate ? 'escalated' : 'pending_review'
+    const created = await tx.skinAssessment.create({
+      data: { leadId: lead.id, consultationId: consultationId || null, status, version: 1, channel: lead.telegramChatId ? 'telegram' : 'website', ...composed.fields },
+    })
+    return { assessment: created, created: true, action: 'created' }
+  })
+  } catch (err) {
+    // The partial unique index (one active assessment per lead) or the consultation key fired: another
+    // writer got there first. Whatever it created is the lead's assessment.
+    if (err?.code !== 'P2002') throw err
+    const rows = (await prisma.skinAssessment.findMany({ where: { leadId: lead.id } })).sort(newestFirst)
+    const winner = (consultationId && rows.find((r) => r.consultationId === consultationId)) || rows.find((r) => ACTIVE.includes(r.status))
+    if (!winner) throw err
+    return { assessment: winner, created: false }
+  }
+
+  // Audit events are written after commit (they reference the assessment row by FK).
+  const a = out.assessment
+  if (out.action === 'created') {
+    await logEvent(a.id, 'created', { toStatus: a.status, version: 1, meta: { escalated: composed.escalate, origin: consultationId ? 'consultation' : 'intake' } })
+  } else if (out.action === 'refreshed' || out.action === 'linked') {
+    await logEvent(a.id, 'consultation_' + out.action, { fromStatus: out.before.status, toStatus: a.status, version: a.version, meta: { consultationId } })
+    // A link-only case keeps the admin's text, so what the new consultation adds is incorporated separately.
+    if (out.action === 'linked') return consultationInfo(a, composed, consultationId)
+  } else if (out.action === 'incorporate') {
+    return consultationInfo(a, composed, consultationId)
+  }
+  return { assessment: a, created: out.created }
+}
+
+const slugsOf = (report) => new Set([
+  ...(report?.reportedConcerns || []), ...(report?.aiDetectedConcerns || []), ...(report?.secondaryConcerns || []),
+  ...(report?.primaryConcern ? [report.primaryConcern] : []),
+].map((c) => c.slug))
+
+/** Feeds a later consultation's answers into the lead's existing active assessment (never overwrites text). */
+async function consultationInfo(a, composed, consultationId) {
+  const known = slugsOf(a.report)
+  const now = slugsOf(composed.fields.report)
+  const still = (a.missingInfo || []).filter((m) => (composed.fields.missingInfo || []).includes(m)) // answered items drop out
+  const updated = await incorporateInformation(a.id, 'system:consultation', {
+    source: 'consultation', refId: 'consultation:' + consultationId,
+    newConcerns: [...now].filter((x) => !known.has(x)), newFlags: composed.fields.safetyFlags,
+    escalate: composed.escalate, missingInfo: still,
+  })
+  return { assessment: updated, created: false }
+}
+
+/**
+ * Incorporates NEW information (a later consultation, photo analysis) into an open assessment
+ * without touching the admin-editable customer text or losing history:
+ *  - the finding is appended to report.supplements (idempotent per refId) and safety flags are unioned;
+ *  - warning signs escalate the case (an approval is cleared; escalating also strips product suggestions);
+ *  - any other relevant new information on an APPROVED report withdraws the approval, because the
+ *    reviewer approved a report that did not include it; it returns to pending_review;
+ *  - everything is audit-logged. Closed (sent / rejected) assessments are never altered.
+ */
+async function incorporateInformation(id, actor, info, attempt = 0) {
+  const a = await load(id)
+  const supplements = Array.isArray(a.report?.supplements) ? a.report.supplements : []
+  if (info.refId && supplements.some((x) => x.refId === info.refId)) return a
+  if (!EDITABLE.includes(a.status)) {
+    await logEvent(id, 'information_received_after_close', { actor, version: a.version, meta: { source: info.source, refId: info.refId } })
+    return a
+  }
+  const flags = [...new Set([...(a.safetyFlags || []), ...(info.newFlags || [])])]
+  const addedFlags = flags.filter((f) => !(a.safetyFlags || []).includes(f))
+  const observations = (info.observations || []).slice(0, 12)
+  const newConcerns = info.newConcerns || []
+  const entry = { source: info.source, refId: info.refId || null, at: new Date().toISOString(), newConcerns, addedFlags, observations, imageQuality: info.imageQuality || null }
+  const report = { ...a.report, supplements: [...supplements, entry] }
+  if (info.source === 'image_analysis' && observations.length) {
+    report.aiObservedFeatures = observations
+    report.imageAnalysis = 'analysed_ai_requires_review'
+  }
+  const data = { report, safetyFlags: flags, missingInfo: info.missingInfo ?? a.missingInfo }
+  const res = await prisma.skinAssessment.updateMany({ where: { id, status: a.status, version: a.version }, data })
+  if (res.count !== 1) {
+    if (attempt < 3) return incorporateInformation(id, actor, info, attempt + 1)
+    throw new AssessmentError('Assessment was changed by another request; retry', 409)
+  }
+  await logEvent(id, 'information_incorporated', {
+    actor, fromStatus: a.status, toStatus: a.status, version: a.version,
+    meta: { source: info.source, refId: info.refId || null, addedFlags, newConcerns, observationCount: observations.length },
+  })
+  let cur = await load(id)
+  if (info.escalate && !cur.escalationRequired && ['pending_review', 'needs_information', 'approved'].includes(cur.status)) {
+    return escalate(id, actor, 'Warning signs found in newly received information')
+  }
+  if ((addedFlags.length || newConcerns.length || observations.length) && cur.status === 'approved') {
+    cur = await moveStatus(cur, 'pending_review', actor, 'returned_to_review',
+      { approvedVersion: null, approvedBy: null, approvedAt: null }, { reason: 'new information received after approval' })
+  }
+  return cur
+}
+
+/** Entry point from the consultation engine. Idempotent per consultation; reuses the lead's active assessment. */
+async function createFromConsultation(leadId, consultationId) {
+  if (consultationId) {
+    const existing = await prisma.skinAssessment.findUnique({ where: { consultationId } })
+    if (existing) return existing
+  }
+  const lead = await prisma.lead.findUnique({ where: { id: leadId } })
+  if (!lead) throw new AssessmentError('Lead not found', 404)
+  const consultation = consultationId ? await prisma.deepConsultation.findUnique({ where: { id: consultationId } }) : null
+  return (await ensureAssessment(lead, consultation?.answers || {}, consultationId)).assessment
+}
+
+/** Entry point for the Action Engine / website / Telegram intake (no deep consultation). Returns { assessment, created }. */
+async function createFromLeadIntake(leadId) {
+  const lead = await prisma.lead.findUnique({ where: { id: leadId } })
+  if (!lead) throw new AssessmentError('Lead not found', 404)
+  const prior = (await prisma.skinAssessment.findMany({ where: { leadId } })).sort(newestFirst)
+  const reusable = prior.find((r) => ACTIVE.includes(r.status)) || prior.find((r) => r.status === 'sent')
+  if (reusable) return { assessment: reusable, created: false }  // cheap pre-check; re-verified under lock below
+  // Map the intake answers onto the consultation stage keys the pipeline understands.
+  const answers = {
+    stage_1: lead.telegramSkinType || '',
+    stage_3: [lead.telegramRoutineGoal, lead.message].filter(Boolean).join(' . '),
+    stage_5: lead.telegramSensitivity || '',
+    stage_7: lead.telegramProductsUsed || '',
+  }
+  return ensureAssessment(lead, answers, null)
+}
+
+/**
+ * After an APPROVED report really reached the customer, move the lead into the
+ * post-diagnosis funnel the legacy engine keys off (diagnosisSent), and restart its
+ * follow-up clocks so a late approval does not trigger an immediate check-in.
+ * Non-fatal: the send already succeeded.
+ */
+async function markLeadAssessmentDelivered(lead, now = new Date()) {
+  const day = 24 * 60 * 60 * 1000
+  const data = {
+    diagnosisSent: true, diagnosisSentAt: now, diagnosisStatus: 'sent',
+    telegramStage: 'diagnosis_sent', lastActionType: 'assessment_sent', lastActionAt: now,
+  }
+  if (!lead.checkInSent) data.checkInSendAfter = new Date(now.getTime() + day)
+  if (!lead.productRecoSent) data.productRecoSendAfter = new Date(now.getTime() + 3 * day)
+  // Do not hijack a lead that is already in a later flow (quote, payment, consult, ...).
+  if (!lead.currentFlow || ['intake', 'awaiting_images', 'diagnosis_pending'].includes(lead.currentFlow)) {
+    Object.assign(data, { currentFlow: 'diagnosis_sent', conversationMode: 'diagnosis_sent' })
+  }
+  try {
+    await prisma.lead.update({ where: { id: lead.id }, data })
+  } catch (err) {
+    console.error('[SkinAssessment] lead state update after send failed:', err.message)
+  }
+}
+
+// ── Review actions ────────────────────────────────────────────────────────────
+
+async function load(id) {
+  const a = await prisma.skinAssessment.findUnique({ where: { id } })
+  if (!a) throw new AssessmentError('Assessment not found', 404)
+  return a
+}
+
+/** Atomic status move: fails with 409 if another request changed the status first. */
+async function moveStatus(a, to, actor, action, extra = {}, meta = null) {
+  if (!(TRANSITIONS[a.status] || []).includes(to)) {
+    throw new AssessmentError(`Cannot move assessment from ${a.status} to ${to}`, 409)
+  }
+  const res = await prisma.skinAssessment.updateMany({ where: { id: a.id, status: a.status }, data: { status: to, ...extra } })
+  if (res.count !== 1) throw new AssessmentError('Assessment was changed by another request; reload and retry', 409)
+  await logEvent(a.id, action, { actor, fromStatus: a.status, toStatus: to, version: a.version, meta })
+  return load(a.id)
+}
+
+async function approve(id, actor) {
+  const a = await load(id)
+  if (a.status === 'escalated') throw new AssessmentError('An escalated case cannot be approved directly; return it to review with a documented reason first', 409)
+  if (a.escalationRequired && ((a.productMatches || []).length || hasProductText(a.customerText))) throw new AssessmentError('Escalated case cannot carry product recommendations; remove them from the text first', 409)
+  return moveStatus(a, 'approved', actor, 'approved', { approvedVersion: a.version, approvedBy: actor, approvedAt: new Date() },
+    { note: 'admin review of cosmetic report; not a clinician diagnosis' })
+}
+
+async function reject(id, actor, reason) {
+  return moveStatus(await load(id), 'rejected', actor, 'rejected', {}, { reason: String(reason || '').slice(0, 500) })
+}
+
+const PRODUCT_BLOCK = /\nCATALOGUE SUGGESTIONS[\s\S]*?(?=\n\n(?:TO IMPROVE|This is a cosmetic))/
+const hasProductText = (t) => /CATALOGUE SUGGESTIONS/.test(t || '')
+
+async function escalate(id, actor, reason) {
+  const a = await load(id)
+  const extra = { escalationRequired: true, productMatches: [], approvedVersion: null, approvedBy: null, approvedAt: null }
+  // An escalated case must not carry product suggestions in the text the customer would eventually get.
+  if (hasProductText(a.customerText)) Object.assign(extra, { customerText: a.customerText.replace(PRODUCT_BLOCK, ''), version: a.version + 1 })
+  return moveStatus(a, 'escalated', actor, 'escalated', extra, { reason: String(reason || '').slice(0, 500) })
+}
+
+/** needs_information / escalated -> pending_review. Escalated returns require a documented reason. */
+async function returnToReview(id, actor, note) {
+  const a = await load(id)
+  if (a.status === 'escalated' && !String(note || '').trim()) throw new AssessmentError('A reason is required to return an escalated case to review')
+  return moveStatus(a, 'pending_review', actor, 'returned_to_review', {}, { note: String(note || '').slice(0, 500) })
+}
+
+/**
+ * Edit text / internal notes. Concern changes go through skinConcernService (routes).
+ * Editing an approved assessment re-opens it: the approval no longer applies.
+ */
+async function editAssessment(id, actor, { customerText, adminNotes }) {
+  const a = await load(id)
+  if (!EDITABLE.includes(a.status)) throw new AssessmentError(`A ${a.status} assessment cannot be edited`, 409)
+  const data = {}
+  if (typeof adminNotes === 'string') data.adminNotes = adminNotes.slice(0, 4000)
+  const textChanged = typeof customerText === 'string' && customerText.trim() && customerText !== a.customerText
+  if (typeof customerText === 'string' && !customerText.trim()) throw new AssessmentError('customerText cannot be empty')
+  if (textChanged) {
+    data.customerText = customerText.slice(0, 12000)
+    data.version = a.version + 1
+  }
+  if (!Object.keys(data).length) return a
+  if (a.status === 'approved') Object.assign(data, { status: 'pending_review', approvedVersion: null, approvedBy: null, approvedAt: null })
+  const res = await prisma.skinAssessment.updateMany({ where: { id, status: a.status, version: a.version }, data })
+  if (res.count !== 1) throw new AssessmentError('Assessment was changed by another request; reload and retry', 409)
+  await logEvent(id, 'edited', {
+    actor, fromStatus: a.status, toStatus: data.status || a.status, version: data.version || a.version,
+    meta: { textChanged: !!textChanged, notesChanged: 'adminNotes' in data }, // contents deliberately not logged
+  })
+  return load(id)
+}
+
+// ── Delivery ──────────────────────────────────────────────────────────────────
+
+const escapeHtml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+
+function chunk(text, size = 3800) {
+  const parts = []
+  let rest = text
+  while (rest.length > size) {
+    let cut = rest.lastIndexOf('\n', size)
+    if (cut < size / 2) cut = size
+    parts.push(rest.slice(0, cut))
+    rest = rest.slice(cut).replace(/^\n/, '')
+  }
+  if (rest) parts.push(rest)
+  return parts
+}
+
+function pickChannel(lead, requested) {
+  const ok = { telegram: !!lead.telegramChatId, email: !!lead.email, whatsapp: !!lead.phone }
+  if (requested) {
+    if (!ok[requested]) throw new AssessmentError(`Lead has no ${requested} contact on file`)
+    return requested
+  }
+  const c = ['telegram', 'email', 'whatsapp'].find((k) => ok[k])
+  if (!c) throw new AssessmentError('Lead has no deliverable contact (Telegram, email or phone)')
+  return c
+}
+
+/** Returns { ok, error } — never throws. */
+async function deliver(lead, channel, text, subject) {
+  try {
+    if (channel === 'telegram') {
+      for (const part of chunk(text)) {
+        const r = await sendTelegramToUser(lead.telegramChatId, escapeHtml(part))
+        if (!r || r.skipped || r.success === false) return { ok: false, error: r?.skipped ? 'telegram_not_configured' : 'telegram_send_failed' }
+      }
+      return { ok: true }
+    }
+    if (channel === 'email') {
+      const r = await sendEmail({ to: lead.email, subject, text })
+      return r?.success ? { ok: true } : { ok: false, error: r?.skipped ? 'email_not_configured' : 'email_send_failed' }
+    }
+    const r = await sendWhatsAppText({ to: lead.phone, body: text })
+    return r?.success ? { ok: true } : { ok: false, error: 'whatsapp_send_failed' }
+  } catch (err) {
+    return { ok: false, error: 'delivery_exception' }
+  }
+}
+
+/** Creates the delivery claim. The unique idempotencyKey makes concurrent/duplicate sends impossible. */
+async function claimDelivery(data) {
+  try {
+    return await prisma.skinAssessmentDelivery.create({ data: { ...data, status: 'pending' } })
+  } catch (err) {
+    if (err?.code !== 'P2002') throw err
+    // A previous attempt exists: only a FAILED one may be retried, atomically.
+    const prev = await prisma.skinAssessmentDelivery.findUnique({ where: { idempotencyKey: data.idempotencyKey } })
+    const res = await prisma.skinAssessmentDelivery.updateMany({ where: { id: prev.id, status: 'failed' }, data: { status: 'pending', error: null } })
+    if (res.count !== 1) throw new AssessmentError('This message has already been sent (or is being sent)', 409)
+    return { ...prev, status: 'pending' }
+  }
+}
+
+async function finishDelivery(delivery, result) {
+  return prisma.skinAssessmentDelivery.update({
+    where: { id: delivery.id },
+    data: result.ok ? { status: 'sent', sentAt: new Date(), error: null } : { status: 'failed', error: result.error },
+  })
+}
+
+/** The ONLY path that sends an assessment: explicit, approved, at the approved version, once. */
+async function sendAssessment(id, actor, { channel } = {}) {
+  const a = await load(id)
+  if (a.status !== 'approved') throw new AssessmentError(`Only an approved assessment can be sent (status: ${a.status})`, 409)
+  if (a.approvedVersion !== a.version) throw new AssessmentError('The approved version is out of date; re-approve before sending', 409)
+  if (a.escalationRequired && ((a.productMatches || []).length || hasProductText(a.customerText))) throw new AssessmentError('Escalated case cannot be sent as a product recommendation', 409)
+  const lead = await prisma.lead.findUnique({ where: { id: a.leadId } })
+  const ch = pickChannel(lead, channel)
+
+  const delivery = await claimDelivery({
+    assessmentId: id, kind: 'report', version: a.version, channel: ch, sentBy: actor,
+    idempotencyKey: `report:${id}:v${a.version}`,
+  })
+  const result = await deliver(lead, ch, a.customerText, 'Your MICAHSKIN skin assessment')
+  await finishDelivery(delivery, result)
+  if (!result.ok) {
+    await logEvent(id, 'send_failed', { actor, fromStatus: a.status, toStatus: a.status, version: a.version, meta: { channel: ch, error: result.error } })
+    throw new AssessmentError(`Delivery failed (${result.error}). The assessment remains approved and can be retried.`, 502)
+  }
+  const updated = await moveStatus(a, 'sent', actor, 'sent', { sentAt: new Date() }, { channel: ch })
+  await markLeadAssessmentDelivered(lead)
+  return { assessment: updated, delivery: { channel: ch, version: a.version } }
+}
+
+/** Sends ONLY the admin-written information request; the assessment itself is never sent. */
+async function requestInformation(id, actor, message, { channel } = {}) {
+  const text = String(message || '').trim()
+  if (!text) throw new AssessmentError('An information-request message is required')
+  if (text.length > 2000) throw new AssessmentError('Message too long (max 2000 characters)')
+  const a = await load(id)
+  if (!['pending_review', 'needs_information'].includes(a.status)) {
+    throw new AssessmentError(`Cannot request information while status is ${a.status}`, 409)
+  }
+  const lead = await prisma.lead.findUnique({ where: { id: a.leadId } })
+  const ch = pickChannel(lead, channel)
+  const hash = crypto.createHash('sha256').update(text).digest('hex').slice(0, 16)
+  const delivery = await claimDelivery({
+    assessmentId: id, kind: 'info_request', version: a.version, channel: ch, sentBy: actor, message: text,
+    idempotencyKey: `info:${id}:v${a.version}:${hash}`,
+  })
+  const result = await deliver(lead, ch, text, 'A question about your MICAHSKIN assessment')
+  await finishDelivery(delivery, result)
+  if (!result.ok) {
+    await logEvent(id, 'info_request_failed', { actor, version: a.version, meta: { channel: ch, error: result.error } })
+    throw new AssessmentError(`Delivery failed (${result.error}).`, 502)
+  }
+  if (a.status === 'needs_information') {
+    await logEvent(id, 'info_requested', { actor, fromStatus: a.status, toStatus: a.status, version: a.version, meta: { channel: ch } })
+    return load(id)
+  }
+  return moveStatus(a, 'needs_information', actor, 'info_requested', {}, { channel: ch })
+}
+
+// ── Reads (admin only) ────────────────────────────────────────────────────────
+
+async function listAssessments({ status, take = 50, skip = 0 } = {}) {
+  return prisma.skinAssessment.findMany({
+    where: status ? { status } : {},
+    orderBy: { createdAt: 'desc' }, take: Math.min(Number(take) || 50, 200), skip: Number(skip) || 0,
+    include: { lead: { select: { id: true, fullName: true, telegramChatId: true } } },
+  })
+}
+
+/** Full reviewer view. Skin image rows exclude fileUrl/telegramFileId (served via the auth proxy only). */
+async function getReviewDetail(id) {
+  const a = await prisma.skinAssessment.findUnique({
+    where: { id },
+    include: { events: { orderBy: { createdAt: 'asc' } }, deliveries: { orderBy: { createdAt: 'asc' } } },
+  })
+  if (!a) throw new AssessmentError('Assessment not found', 404)
+  const [lead, consultation, concernRows, images] = await Promise.all([
+    prisma.lead.findUnique({ where: { id: a.leadId }, select: { id: true, fullName: true, message: true, skinConcern: true, telegramSkinType: true, telegramSensitivity: true, telegramChatId: true, email: true, phone: true, imageUploadStatus: true, imageUploadCount: true } }),
+    a.consultationId ? prisma.deepConsultation.findUnique({ where: { id: a.consultationId } }) : null,
+    concernSvc.getLeadConcerns(a.leadId, { includeRemoved: true }),
+    prisma.leadSkinImage.findMany({ where: { leadId: a.leadId }, select: { id: true, mimeType: true, uploadedAt: true, status: true, analysisStatus: true, analysis: true, analyzedAt: true, analysisModel: true } }),
+  ])
+  return {
+    assessment: a,
+    lead,
+    consultation: consultation && { id: consultation.id, status: consultation.status, answers: consultation.answers, completedAt: consultation.completedAt },
+    concerns: concernRows.map((r) => ({
+      id: r.id, slug: r.concern.slug, name: r.concern.name, category: r.concern.category?.name, concernType: r.concern.concernType,
+      source: r.source, isPrimary: r.isPrimary, confidence: r.confidence, note: r.note, removedAt: r.removedAt,
+    })),
+    images,
+    notices: { approvalMeaning: 'Admin approval confirms the cosmetic report is ready to send. It is NOT a clinician diagnosis.' },
+  }
+}
+
+module.exports = {
+  AssessmentError, STATUSES, TRANSITIONS, DISCLAIMER,
+  buildReport, findMissingInfo, createFromConsultation, createFromLeadIntake, ensureAssessment, incorporateInformation, getAssessment: load, markLeadAssessmentDelivered,
+  approve, reject, escalate, returnToReview, editAssessment, sendAssessment, requestInformation,
+  listAssessments, getReviewDetail, chunk,
+}

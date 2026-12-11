@@ -70,12 +70,12 @@ export async function submitAcademyRegistration(formData) {
  * Attempt admin login. Sends password to the server — never hardcode credentials here.
  * On success, the server sets an HTTP-only session cookie valid for 7 days.
  */
-export async function loginAdmin(password) {
+export async function loginAdmin(password, email) {
   const res = await fetch(`${BASE_URL}/api/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     credentials: 'include', // Required to receive the session cookie
-    body: JSON.stringify({ password }),
+    body: JSON.stringify(email ? { email, password } : { password }),
   })
   const data = await res.json()
   if (!res.ok) throw data
@@ -1070,3 +1070,55 @@ export async function fetchPublicBundle(slug) {
   if (!res.ok) throw data
   return data
 }
+
+// ── Dermatology Intelligence ─────────────────────────────────────────────────
+
+/** Public — active skin-concern taxonomy for intake forms. */
+export async function fetchSkinConcernTaxonomy() {
+  const res = await fetch(`${BASE_URL}/api/skin-concerns`)
+  const data = await res.json()
+  if (!res.ok) throw data
+  return data
+}
+
+const SKIN = `${BASE_URL}/api/admin/skin`
+const jsonOpts = (method, body) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) })
+
+
+export const fetchSkinAnalytics = (filters = {}) => protectedFetch(`${SKIN}/analytics${buildQuery(filters)}`)
+export const fetchSkinConcernLeads = (filters = {}) => protectedFetch(`${SKIN}/leads${buildQuery(filters)}`)
+export const fetchSkinTrends = (filters = {}, granularity = 'month') => protectedFetch(`${SKIN}/trends${buildQuery({ ...filters, granularity })}`)
+export const fetchLeadSkinCensus = (leadId) => protectedFetch(`${SKIN}/leads/${encodeURIComponent(leadId)}/census`)
+/** Census reconciliation: preview by default (no writes); pass apply=true to write. Super Admin only. */
+export const reconcileSkinCensus = (apply = false) => protectedFetch(`${SKIN}/census/reconcile`, jsonOpts('POST', { apply }))
+/** Authenticated CSV download using the active filters. */
+export async function downloadSkinConcernExport(filters = {}) {
+  const res = await fetch(`${SKIN}/export.csv${buildQuery(filters)}`, { credentials: 'include' })
+  if (res.status === 401) _dispatchSessionExpired()
+  if (!res.ok) throw new Error('Export failed')
+  const url = URL.createObjectURL(await res.blob())
+  const a = document.createElement('a')
+  a.href = url
+  a.download = 'skin-concern-leads.csv'
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
+export const fetchLeadSkinConcerns = (leadId) => protectedFetch(`${SKIN}/leads/${encodeURIComponent(leadId)}/concerns`)
+export const addLeadSkinConcern = (leadId, slug, primary = false) => protectedFetch(`${SKIN}/leads/${encodeURIComponent(leadId)}/concerns`, jsonOpts('POST', { slug, primary }))
+export const setLeadPrimaryConcern = (leadId, slug) => protectedFetch(`${SKIN}/leads/${encodeURIComponent(leadId)}/concerns/primary`, jsonOpts('PUT', { slug }))
+export const removeLeadSkinConcern = (leadId, slug) => protectedFetch(`${SKIN}/leads/${encodeURIComponent(leadId)}/concerns/${encodeURIComponent(slug)}`, { method: 'DELETE' })
+
+export const fetchSkinAssessments = (status) => protectedFetch(`${SKIN}/assessments${buildQuery({ status })}`)
+export const fetchSkinAssessment = (id) => protectedFetch(`${SKIN}/assessments/${encodeURIComponent(id)}`)
+export const editSkinAssessment = (id, body) => protectedFetch(`${SKIN}/assessments/${encodeURIComponent(id)}`, jsonOpts('PATCH', body))
+export const skinAssessmentAction = (id, action, body) => protectedFetch(`${SKIN}/assessments/${encodeURIComponent(id)}/${action}`, jsonOpts('POST', body))
+
+// ── Admin accounts (Super Admin) and photo analysis ──────────────────────────
+const ADMIN_USERS = `${BASE_URL}/api/admin/users`
+export const fetchAdminUsers = () => protectedFetch(ADMIN_USERS)
+export const createAdminUser = (body) => protectedFetch(ADMIN_USERS, jsonOpts('POST', body))
+export const updateAdminUser = (id, body) => protectedFetch(`${ADMIN_USERS}/${encodeURIComponent(id)}`, jsonOpts('PATCH', body))
+export const resetAdminUserPassword = (id, password) => protectedFetch(`${ADMIN_USERS}/${encodeURIComponent(id)}/reset-password`, jsonOpts('POST', { password }))
+export const fetchAdminAudit = (params = {}) => protectedFetch(`${ADMIN_USERS}/audit/events${buildQuery(params)}`)
+export const analyzeSkinAssessmentImages = (id, force = false) => skinAssessmentAction(id, 'analyze-images', { force })

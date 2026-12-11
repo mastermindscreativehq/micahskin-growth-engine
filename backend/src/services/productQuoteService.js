@@ -112,43 +112,12 @@ async function generatePaymentLink(lead, quote) {
 function buildDiagnosisAndQuoteMessage(lead, quote, paymentLink) {
   const firstName = (lead.fullName || 'there').split(' ')[0]
 
-  const diag    = (typeof lead.diagnosis === 'object' && lead.diagnosis) ? lead.diagnosis : {}
-  const routine = (typeof lead.routine   === 'object' && lead.routine)   ? lead.routine   : {}
-
-  const assessment = diag.text || null
-  const notes      = Array.isArray(diag.notes)      ? diag.notes      : []
-  const morning    = Array.isArray(routine.morning) ? routine.morning : []
-  const night      = Array.isArray(routine.night)   ? routine.night   : []
-
   const lines = []
 
   lines.push(`Hi ${firstName} 🌿`)
   lines.push('')
-  lines.push("Here's your personalised skincare plan and product quote:")
+  lines.push("Here's your product quote from our team:")
 
-  if (assessment) {
-    lines.push('')
-    lines.push('<b>Skin Assessment:</b>')
-    lines.push(assessment)
-  }
-
-  if (morning.length > 0) {
-    lines.push('')
-    lines.push('<b>Morning Routine:</b>')
-    morning.forEach((step, i) => lines.push(`${i + 1}. ${step}`))
-  }
-
-  if (night.length > 0) {
-    lines.push('')
-    lines.push('<b>Night Routine:</b>')
-    night.forEach((step, i) => lines.push(`${i + 1}. ${step}`))
-  }
-
-  if (notes.length > 0) {
-    lines.push('')
-    lines.push('<b>Important Notes:</b>')
-    notes.forEach(n => lines.push(`• ${n}`))
-  }
 
   if (quote.items && quote.items.length > 0) {
     lines.push('')

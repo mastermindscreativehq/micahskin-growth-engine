@@ -10,7 +10,7 @@ const REVIEW_IN_PROGRESS_MSG =
   "Thank you for sharing your details and photos.\n\n" +
   "Our skincare specialist is reviewing your skin condition carefully.\n" +
   "We take this step seriously to avoid recommending the wrong treatment.\n\n" +
-  "You will receive your personalized diagnosis shortly.";
+  "You will receive your skincare assessment once it has been reviewed by our team.";
 
 /**
  * Resolves a Telegram file_id to a downloadable URL via the getFile API.

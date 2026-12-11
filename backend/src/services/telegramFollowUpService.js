@@ -146,9 +146,8 @@ function _buildProgressPositive(lead) {
   }
   const timeframe = timeframes[lead.primaryConcern] || '4–6 weeks for visible improvement'
 
-  const productPrompt = lead.recommendedProductsText
-    ? `\n\nHave you been able to get all the recommended products yet? If you're missing any, let me know which — I'll help you prioritise what to grab first.`
-    : `\n\nAre you working with the full routine we recommended, or still building it out?`
+  // Legacy lead.recommendedProductsText is unreviewed: never echoed or referred to.
+  const productPrompt = `\n\nAre you working with a full routine, or still building it out?`
 
   return (
     `That's great to hear, ${firstName}! 🌿\n\n` +
@@ -206,9 +205,7 @@ function _buildRoutineConfusion(lead) {
     '3. Moisturiser',
   ].join('\n')
 
-  const productNote = lead.recommendedProductsText
-    ? `\n\nFor your specific ${routineLevel} routine:\n${lead.recommendedProductsText}`
-    : ''
+  const productNote = ''  // legacy recommendedProductsText is unreviewed; never sent
 
   return (
     `Happy to clarify — here's the standard order for a ${routineLevel} routine:\n\n` +
@@ -256,9 +253,7 @@ function _buildProductHelp(lead) {
   const channelGuide = channelsByBudget[budget] ||
     `Most options are on Jumia, or DM us on WhatsApp for availability: ${WHATSAPP_LINK}`
 
-  const productNote = lead.recommendedProductsText
-    ? `Based on your routine, here's what to look for:\n${lead.recommendedProductsText}\n\n`
-    : ''
+  const productNote = ''  // legacy recommendedProductsText is unreviewed; never sent
 
   return (
     `Let me help you track these down, ${firstName}.\n\n` +

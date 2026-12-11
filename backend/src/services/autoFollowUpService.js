@@ -255,6 +255,8 @@ async function processConsultNudges() {
 // After 24h of inactivity following a diagnosis, suggests the best next step
 // based on the lead's monetization score (recommendedNextOffer field).
 
+const UNRELEASED_ASSESSMENT_STATUSES = ['draft', 'pending_review', 'needs_information', 'escalated', 'approved']
+
 async function processDiagnosisNoAction() {
   const now = new Date()
   const h24 = new Date(now.getTime() - 24 * 60 * 60 * 1000)
@@ -265,6 +267,8 @@ async function processDiagnosisNoAction() {
       status:         { not: 'closed' },
       telegramChatId: { not: null },
       followUpStopped: false,
+      // "Your diagnosis is ready" must never go out while an assessment is still under review.
+      skinAssessments: { none: { status: { in: UNRELEASED_ASSESSMENT_STATUSES } } },
       OR: [
         { diagnosisSentAt: { lt: h24 } },
         { diagnosisSentAt: null, lastInteractionAt: { lt: h24 } },
@@ -356,6 +360,7 @@ async function countFollowUpsDue() {
       where: {
         ...safeBase,
         currentFlow: 'diagnosis_sent',
+        skinAssessments: { none: { status: { in: UNRELEASED_ASSESSMENT_STATUSES } } },
         followUpLogs: { none: { followUpType: 'diagnosis_no_action' } },
         OR: [
           { diagnosisSentAt: { lt: h24 } },

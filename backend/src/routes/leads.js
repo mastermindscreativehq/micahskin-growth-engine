@@ -188,7 +188,7 @@ router.post('/:id/deep-consult/send-human-offer', requireAuth, async (req, res) 
 // ── Skin image sub-resource ───────────────────────────────────────────────────
 
 // GET /api/leads/:id/skin-images — list all images for a lead
-router.get('/:id/skin-images', requireAuth, async (req, res) => {
+router.get('/:id/skin-images', requireAuth.permission('images:view'), async (req, res) => {
   try {
     const images = await prisma.leadSkinImage.findMany({
       where:   { leadId: req.params.id },
@@ -204,7 +204,7 @@ router.get('/:id/skin-images', requireAuth, async (req, res) => {
 
 // GET /api/leads/:id/skin-images/:imageId/file — authenticated photo bytes.
 // Fetches a fresh Telegram download per request; never exposes Telegram URLs.
-router.get('/:id/skin-images/:imageId/file', requireAuth, getSkinImageFile)
+router.get('/:id/skin-images/:imageId/file', requireAuth.permission('images:view'), getSkinImageFile)
 
 // PATCH /api/leads/:id/skin-images/:imageId — admin updates status / notes
 router.patch('/:id/skin-images/:imageId', requireAuth, async (req, res) => {

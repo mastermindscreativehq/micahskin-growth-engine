@@ -2,6 +2,7 @@ const prisma = require('../lib/prisma')
 const { sendAndLogTelegramMessage, formatLeadTelegramMessage, buildLeadTelegramStartLink } = require('./telegramService')
 const { sendMessage } = require('./messageSenderService')
 const { normalizePhoneNumber } = require('../utils/phoneUtils')
+const { resolveConcerns, replaceCustomerConcerns } = require('./skinConcernService')
 
 // Statuses that block automated and CRM-triggered sends
 const STOP_STATUSES = ['engaged', 'interested', 'closed']
@@ -109,7 +110,24 @@ async function createLead(data) {
     fullName, email, phone, sourcePlatform, skinConcern, message,
     sourceType, handle, campaign, intentTag,
     utmSource, utmMedium, utmCampaign, utmContent, utmTerm,
+    concernSlugs, primaryConcernSlug, otherConcernText,
   } = data
+
+  // Optional multi-concern selection — validated against the canonical taxonomy up front,
+  // so a bad slug is a 400 rather than a half-created lead.
+  let validConcernSlugs = []
+  if (concernSlugs !== undefined && concernSlugs !== null) {
+    if (!Array.isArray(concernSlugs) || concernSlugs.length > 20) {
+      errors.push('concernSlugs must be an array of at most 20 concern slugs')
+    } else {
+      try {
+        await resolveConcerns([...concernSlugs, ...(primaryConcernSlug ? [primaryConcernSlug] : [])])
+        validConcernSlugs = concernSlugs
+      } catch (err) {
+        errors.push(err.message)
+      }
+    }
+  }
 
   if (!fullName || typeof fullName !== 'string' || fullName.trim() === '') {
     errors.push('fullName is required')
@@ -183,6 +201,17 @@ async function createLead(data) {
       utmTerm: utmTerm?.trim() || null,
     },
   })
+
+  // Persist the customer's concern selection (non-blocking for lead creation).
+  if (validConcernSlugs.length) {
+    try {
+      await replaceCustomerConcerns(lead.id, {
+        slugs: validConcernSlugs, primarySlug: primaryConcernSlug || null, otherText: otherConcernText || null,
+      })
+    } catch (err) {
+      console.error('[Leads] concern capture failed:', err.message)
+    }
+  }
 
   // Always send the admin alert with full lead details + suggested reply
   sendAndLogTelegramMessage(formatLeadTelegramMessage(lead), {

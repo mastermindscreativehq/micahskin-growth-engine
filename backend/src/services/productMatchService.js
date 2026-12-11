@@ -1,6 +1,7 @@
 'use strict'
 
 const prisma = require('../lib/prisma')
+const { CONCERNS } = require('../config/skinConcernTaxonomy')
 
 // Maps primaryConcern → ordered category steps for morning + night routines
 const CONCERN_STEP_MAP = {
@@ -167,4 +168,83 @@ async function matchProductsForLeadId(leadId) {
   })
 }
 
-module.exports = { matchProductsForLead, matchProductsForLeadId, scoreProduct }
+// ── Assessment matching (Dermatology Intelligence) ───────────────────────────
+// Conservative by design: only verified catalogue rows, only cosmetic concerns,
+// and "no recommendation" is a valid result. Nothing here is invented — every
+// field returned comes straight from the SkincareProduct row.
+
+const PREGNANCY_RESTRICTED = ['retinol', 'retinoid', 'retinal', 'tretinoin', 'salicylic', 'hydroquinone', 'benzoyl']
+const PRODUCT_KEYS = Object.fromEntries(CONCERNS.map((c) => [c.slug, c.productKeys]))
+
+function detectSkinTypes(text) {
+  const t = String(text || '').toLowerCase()
+  return ['oily', 'dry', 'combination', 'normal', 'sensitive'].filter((k) => t.includes(k))
+}
+
+/** Pure eligibility check for one product. Returns { eligible, reasons, matchedKeys }. */
+function evaluateProduct(product, ctx) {
+  const reasons = []
+  if (!product.isActive || product.reviewStatus !== 'approved') reasons.push('not_approved_or_inactive')
+  if (product.availabilityStatus === 'unavailable' || product.stockStatus === 'out_of_stock') reasons.push('unavailable')
+  if (!product.keyIngredients?.length || !product.description || (product.confidenceScore ?? 1) < 0.5) {
+    reasons.push('insufficient_verified_data')
+  }
+  const matchedKeys = (product.concernsSupported || []).filter((k) => ctx.productKeys.includes(k))
+  if (!matchedKeys.length) reasons.push('no_concern_match')
+
+  const text = ctx.contextText.toLowerCase()
+  for (const c of product.contraindications || []) {
+    if (c && text.includes(c.toLowerCase())) reasons.push('contraindicated: ' + c)
+  }
+  const ingredients = (product.keyIngredients || []).join(' ').toLowerCase()
+  if (ctx.pregnancy && PREGNANCY_RESTRICTED.some((i) => ingredients.includes(i))) reasons.push('pregnancy_precaution')
+  if (ctx.sensitive && !product.sensitivityFriendly) reasons.push('sensitivity_suitability_not_established')
+  const types = product.skinTypesSupported || []
+  if (ctx.skinTypes.length && types.length && !types.includes('all') && !ctx.skinTypes.some((t) => types.includes(t))) {
+    reasons.push('skin_type_mismatch')
+  }
+  return { eligible: reasons.length === 0, reasons, matchedKeys }
+}
+
+/**
+ * @param {{ concerns: Array<{slug,name,concernType}>, contextText: string, precautionFlags: string[], skinType?: string, sensitive?: boolean }} p
+ * @returns {{ matches: object[], excluded: object[], reason: string|null }}
+ */
+async function matchCatalogueForAssessment({ concerns, contextText = '', precautionFlags = [], skinType = '', sensitive = false }) {
+  const cosmetic = concerns.filter((c) => c.concernType === 'cosmetic' && (PRODUCT_KEYS[c.slug] || []).length)
+  if (!cosmetic.length) return { matches: [], excluded: [], reason: 'no_cosmetic_concern_with_catalogue_mapping' }
+
+  const keys = [...new Set(cosmetic.flatMap((c) => PRODUCT_KEYS[c.slug]))]
+  const candidates = await prisma.skincareProduct.findMany({
+    where: { isActive: true, reviewStatus: 'approved', concernsSupported: { hasSome: keys } },
+    orderBy: { confidenceScore: 'desc' },
+    take: 100,
+  })
+  const ctx = {
+    productKeys: keys,
+    contextText: contextText + ' ' + skinType,
+    pregnancy: precautionFlags.includes('pregnancy_or_breastfeeding'),
+    sensitive: sensitive || cosmetic.some((c) => c.slug === 'skin_sensitivity'),
+    skinTypes: detectSkinTypes(skinType),
+  }
+  const matches = []
+  const excluded = []
+  for (const p of candidates) {
+    const ev = evaluateProduct(p, ctx)
+    if (!ev.eligible) { excluded.push({ productId: p.id, productName: p.productName, reasons: ev.reasons }); continue }
+    const matchedConcerns = cosmetic.filter((c) => PRODUCT_KEYS[c.slug].some((k) => ev.matchedKeys.includes(k))).map((c) => c.name)
+    matches.push({
+      productId: p.id, productName: p.productName, brand: p.brand, category: p.category,
+      price: p.price, currency: p.currency, purchaseUrl: p.purchaseUrl,
+      keyIngredients: p.keyIngredients, matchedConcerns,
+      precautions: [...(p.contraindications || []), 'Patch test before first use and stop if irritation occurs.'],
+      limitations: 'Cosmetic product. Matched on catalogue concern tags and listed ingredients; individual results vary and it does not treat medical conditions.',
+      _rank: matchedConcerns.length,
+    })
+  }
+  matches.sort((a, b) => b._rank - a._rank)
+  const top = matches.slice(0, 5).map(({ _rank, ...m }) => m)
+  return { matches: top, excluded, reason: top.length ? null : 'no_verified_suitable_product' }
+}
+
+module.exports = { matchProductsForLead, matchProductsForLeadId, scoreProduct, evaluateProduct, matchCatalogueForAssessment }

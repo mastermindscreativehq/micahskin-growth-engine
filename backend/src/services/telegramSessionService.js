@@ -2,6 +2,11 @@
 
 const prisma = require('../lib/prisma')
 const { diagnoseLead } = require('./diagnosisEngineService')
+const concernSvc = require('./skinConcernService')
+
+const GOAL_PROMPT =
+  'What skin concerns would you like help with? You can list more than one — the first is your main concern. ' +
+  'Not sure? Just say "not sure".'
 
 const DIAGNOSIS_DELAY_MINUTES = parseInt(process.env.DIAGNOSIS_DELAY_MINUTES || '10', 10)
 
@@ -81,7 +86,7 @@ async function handleTelegramMessage(userId, text) {
       where: { userId },
       data: { stage: 'ASK_GOAL', data: {}, completed: false },
     })
-    return 'What skin concern would you like help with?'
+    return GOAL_PROMPT
   }
 
   switch (session.stage) {
@@ -212,6 +217,20 @@ async function handleTelegramMessage(userId, text) {
         leadId = newLead.id
       }
 
+      // Multi-concern intake, validated against the taxonomy. A failure never blocks intake.
+      let noted = ''
+      try {
+        const parsed = concernSvc.parseCustomerConcernText(collectedData.goal)
+        const rows = await concernSvc.replaceCustomerConcerns(leadId, { ...parsed, primarySlug: parsed.slugs[0] || null }) // first mentioned = main
+        const list = concernSvc.summarizeConcerns(rows).filter((c) => c.sources.includes('customer_reported'))
+        if (list.length) {
+          noted = 'Noted concerns: ' + list.map((c) => c.name + (c.isPrimary ? ' (main)' : '')).join(', ') +
+            '. To change them, send /start to begin again.\n\n'
+        }
+      } catch (err) {
+        console.error('[Intake] concern capture failed:', err.message)
+      }
+
       console.log(
         `[Intake] questions complete, awaiting images | ` +
         `userId=${userId} leadId=${leadId} ` +
@@ -221,6 +240,7 @@ async function handleTelegramMessage(userId, text) {
       )
 
       return (
+        noted +
         'Optional: You can upload up to 5 clear skin photos so our skincare team can better understand your concern.\n\n' +
         'Send the photos now, or type <b>SKIP</b> to continue without photos.'
       )
@@ -268,7 +288,7 @@ async function handleTelegramMessage(userId, text) {
           'Thank you for sharing your details.\n\n' +
           'Our skincare specialist is reviewing your skin condition carefully.\n' +
           'We take this step seriously to avoid recommending the wrong treatment.\n\n' +
-          "You'll receive your personalized diagnosis shortly."
+          "You'll receive your skincare assessment once it has been reviewed by our team."
         )
       }
 

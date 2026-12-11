@@ -7,6 +7,7 @@ import SkincareForm from './components/SkincareForm.jsx'
 import SuccessMessage from './components/SuccessMessage.jsx'
 import AdminLogin from './components/AdminLogin.jsx'
 import AdminDashboard from './components/AdminDashboard.jsx'
+import { SkinReviewQueue } from './components/DermatologyPanel.jsx'
 import PrivacyPolicyPage from './pages/PrivacyPolicyPage.jsx'
 import TermsOfServicePage from './pages/TermsOfServicePage.jsx'
 import ContactPage from './pages/ContactPage.jsx'
@@ -124,12 +125,13 @@ function AdminView() {
   const navigate = useNavigate()
   // null = session check in progress | false = not authenticated | true = authenticated
   const [authed, setAuthed] = useState(null)
+  const [role, setRole] = useState(null)
 
-  useEffect(() => {
-    checkAdminSession()
-      .then(() => setAuthed(true))
-      .catch(() => setAuthed(false))
-  }, [])
+  const loadSession = () => checkAdminSession()
+    .then((r) => { setRole(r.role || null); setAuthed(true) })
+    .catch(() => setAuthed(false))
+
+  useEffect(() => { loadSession() }, [])
 
   // When any protected API call returns 401 (e.g. backend restarted and cleared
   // the in-memory session store), automatically drop back to the login form so
@@ -158,13 +160,29 @@ function AdminView() {
   }
 
   if (authed === false) {
-    return <AdminLogin onSuccess={() => setAuthed(true)} />
+    return <AdminLogin onSuccess={loadSession} />
+  }
+
+  // A Clinical Reviewer only ever sees the skin review queue; the API refuses everything else anyway.
+  if (role === 'clinical_reviewer') {
+    return (
+      <div className="min-h-screen bg-gray-50">
+        <header className="border-b border-gray-200 bg-white">
+          <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-3">
+            <h1 className="text-lg font-bold text-gray-900">MICAHSKIN <span className="text-brand-600">Clinical Review</span></h1>
+            <button onClick={handleLogout} className="rounded-lg border border-gray-200 px-3 py-1.5 text-sm text-gray-500 hover:bg-red-50">Sign out</button>
+          </div>
+        </header>
+        <main className="mx-auto max-w-6xl px-4 py-6"><SkinReviewQueue /></main>
+      </div>
+    )
   }
 
   return (
     <AdminDashboard
       onBack={() => navigate('/')}
       onLogout={handleLogout}
+      role={role}
     />
   )
 }

@@ -4,9 +4,9 @@
  * deepConsultService.js — AI Consult Engine
  *
  * Triggered when a post-diagnosis lead replies CONSULT (the keyword).
- * Runs a 9-stage deep consultation collecting structured answers, then
- * auto-generates an assessment (Stage 10), treatment protocol (Stage 11),
- * and final options (Stage 12).
+ * Runs a 9-stage deep consultation collecting structured answers, then hands
+ * them to skinAssessmentService, which saves an INTERNAL assessment for admin
+ * review. Nothing clinical-sounding is ever sent to the customer automatically.
  *
  * Separate from the human consult offer (HUMAN CONSULT / PRIVATE CONSULT keyword)
  * which routes directly to WhatsApp booking — that path is unchanged.
@@ -14,7 +14,7 @@
  * Flow:
  *   CONSULT keyword → startDeepConsult
  *   Mid-consult reply → handleDeepConsultReply
- *   After final stage → auto-generate assessment + protocol + options
+ *   After final stage → internal assessment saved as pending_review/escalated
  *   Status: in_progress → completed (or abandoned if admin marks it)
  *
  * Red flags trigger needsHumanReview = true and recommend HUMAN CONSULT.
@@ -23,6 +23,7 @@
 const prisma = require('../lib/prisma')
 const { sendTelegramToUser, sendTelegramMessage } = require('./telegramService')
 const { scoreLeadMonetization } = require('./monetizationScoringService')
+const { detectRedFlags } = require('./skinSafetyService')
 
 const LEAD_BOT_TOKEN = process.env.TELEGRAM_LEAD_BOT_TOKEN
 
@@ -134,185 +135,6 @@ const STAGE_NAMES = {
   10: 'Diagnosis & Assessment',
   11: 'Treatment Protocol',
   12: 'Follow-up Protocol',
-}
-
-// ── Red flag detection ────────────────────────────────────────────────────────
-
-const RED_FLAG_PATTERNS = [
-  { re: /bleed(ing)?|blood|haemorrhag|hemorrhag/i,                                        flag: 'bleeding' },
-  { re: /spreading (rapidly|fast|quickly|everywhere)|spread(ing)? all over/i,             flag: 'spreading_rapidly' },
-  { re: /severe pain|extreme(ly)? pain(ful)?|unbearable|excruciating/i,                   flag: 'severe_pain' },
-  { re: /pus|infected|infection|swollen|swelling|fever|discharge/i,                        flag: 'infection_signs' },
-  { re: /pregnant|breastfeed(ing)?|nursing|postpartum/i,                                   flag: 'pregnancy_or_breastfeeding' },
-  { re: /steroid|clobetasol|betamethasone|bleach(ing)?|toning soap|hydroquinone|mercury/i, flag: 'steroid_or_bleaching_misuse' },
-  { re: /PCOS|polycystic|thyroid|insulin resistance|hormonal imbalance/i,                  flag: 'hormonal_systemic_issue' },
-  { re: /autoimmune|lupus|psoriasis.{0,20}spreading|eczema.{0,20}(all over|full body)/i,  flag: 'systemic_autoimmune' },
-]
-
-function detectRedFlags(allAnswersText) {
-  const flags = []
-  for (const { re, flag } of RED_FLAG_PATTERNS) {
-    if (re.test(allAnswersText) && !flags.includes(flag)) {
-      flags.push(flag)
-    }
-  }
-  return flags
-}
-
-// ── Assessment generator ──────────────────────────────────────────────────────
-
-function buildAssessment(lead, answers, redFlags) {
-  const concern   = (lead.primaryConcern || lead.skinConcern || 'your skin concern').replace(/_/g, ' ')
-  const symptoms  = answers.stage_3 || ''
-  const triggers  = answers.stage_6 || ''
-  const lifestyle = answers.stage_8 || ''
-  const meds      = answers.stage_5 || ''
-
-  const severityMatch = symptoms.match(/\b([1-9]|10)\b/)
-  const severity      = severityMatch ? severityMatch[0] : null
-
-  const today = new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'long', year: 'numeric' })
-
-  let text =
-    `🩺 <b>MICAHSKIN Skin Consultation — Assessment</b>\n\n` +
-    `<b>Client:</b> ${lead.fullName}\n` +
-    `<b>Primary Concern:</b> ${concern}\n` +
-    `<b>Date:</b> ${today}\n\n` +
-    `<b>─── Clinical Assessment ───</b>\n\n` +
-    `Based on your detailed consultation, here is our assessment:\n\n` +
-    `<b>1. Clinical Picture</b>\n` +
-    `Your primary concern is <b>${concern}</b>. `
-
-  if (severity) text += `You rate severity at ${severity}/10. `
-  text +=
-    `The history and symptom pattern you've described gives us a clear picture of what is happening at the skin barrier level.\n\n`
-
-  // Contributing factor analysis
-  const factors = []
-  if (/stress|stressed|burnout|anxiety/i.test(triggers + lifestyle)) {
-    factors.push('chronic stress — elevates cortisol, directly disrupts skin barrier function')
-  }
-  if (/dairy|milk|cheese|yogurt|whey/i.test(triggers + lifestyle)) {
-    factors.push('dairy consumption — linked to increased sebum production and hormonal disruption')
-  }
-  if (/sugar|sweets|soda|processed food/i.test(lifestyle)) {
-    factors.push('high-glycaemic diet — triggers insulin spikes that worsen inflammation')
-  }
-  if (/sleep|tired|fatigue/i.test(lifestyle) && !/\b[789]\b|\b10\b/.test(lifestyle)) {
-    factors.push('sleep deprivation — impairs overnight skin repair and immune response')
-  }
-  if (/steroid|bleach|lighten|toning/i.test(meds)) {
-    factors.push('history of skin-lightening or steroid product use — can compromise the barrier and cause rebound damage')
-  }
-  if (/no spf|no sunscreen|don.?t use spf|don't wear/i.test(answers.stage_7 || '')) {
-    factors.push('insufficient daily SPF — UV exposure drives pigmentation, premature ageing, and most chronic skin concerns')
-  }
-
-  text += `<b>2. Likely Contributing Factors</b>\n`
-  if (factors.length > 0) {
-    text += factors.map(f => `• ${f}`).join('\n') + '\n\n'
-  } else {
-    text +=
-      `Based on your responses, contributing factors will be better assessed once the full history is reviewed by a specialist.\n\n`
-  }
-
-  // Red flags
-  if (redFlags.length > 0) {
-    const FLAG_TEXT = {
-      bleeding:                  '• Active bleeding or blood reported — requires urgent medical evaluation',
-      spreading_rapidly:         '• Rapidly spreading skin changes — may indicate an acute reaction or systemic issue',
-      severe_pain:               '• Severe pain reported — may indicate deeper tissue involvement or infection',
-      infection_signs:           '• Signs consistent with infection (pus, swelling, fever) — medical attention required',
-      pregnancy_or_breastfeeding: '• Pregnancy or breastfeeding noted — many active ingredients are contraindicated; full protocol adjustment required',
-      steroid_or_bleaching_misuse: '• History of steroid or bleaching product use — skin barrier likely compromised; specialist management required',
-      hormonal_systemic_issue:   '• Hormonal condition present (PCOS / thyroid / insulin resistance) — skin concern is likely hormonally driven; topical products alone will have limited effect without systemic support',
-      systemic_autoimmune:       '• Autoimmune or systemic condition noted — dermatologist involvement may be required',
-    }
-    text += `⚠️ <b>3. Clinical Flags Identified</b>\n`
-    for (const flag of redFlags) {
-      if (FLAG_TEXT[flag]) text += FLAG_TEXT[flag] + '\n'
-    }
-    text +=
-      `\n<b>Recommendation:</b> Given the flags above, we strongly recommend a direct consultation with our specialist before any active protocol.\n\n`
-  }
-
-  text +=
-    `<b>${redFlags.length > 0 ? '4' : '3'}. What This Means For You</b>\n` +
-    `Your skin concern is manageable with the right protocol — but it requires a targeted, staged approach, not a generic routine. ` +
-    (redFlags.length > 0
-      ? `Given the flags above, certain aspects of your protocol need careful management to avoid worsening the condition.`
-      : `With the correct products and habits, meaningful improvement is realistic within 6–12 weeks.`)
-
-  return text
-}
-
-// ── Protocol generator ────────────────────────────────────────────────────────
-
-function buildProtocol(lead, answers, redFlags) {
-  const concern     = (lead.primaryConcern || lead.skinConcern || 'your skin concern').replace(/_/g, ' ')
-  const routine     = answers.stage_7 || ''
-  const medHistory  = answers.stage_4 || ''
-  const meds        = answers.stage_5 || ''
-  const hasActives  = /retinol|AHA|BHA|acid|exfoliat|vitamin c|niacinamide|benzoyl/i.test(routine)
-  const hasBlCream  = /steroid|bleach|lighten|toning/i.test(meds)
-  const isPregnant  = /pregnant|breastfeed/i.test(medHistory)
-  const hasHormonal = redFlags.includes('hormonal_systemic_issue')
-
-  let text =
-    `💊 <b>Stage 11 — Treatment Protocol</b>\n\n` +
-    `<b>Recommended Approach for ${concern}:</b>\n\n` +
-    `<b>Phase 1 — Restore (Weeks 1–4)</b>\n` +
-    `• Strip your routine to the essentials: gentle cleanser, barrier-repairing moisturiser, SPF\n`
-
-  if (hasBlCream) {
-    text += `• Stop all bleaching and lightening products immediately — skin needs time to recover\n`
-  }
-  if (hasActives) {
-    text += `• Pause all actives for 2 weeks to reset your barrier before reintroducing anything\n`
-  }
-  text +=
-    `• Prioritise hydration: ceramide or hyaluronic-based moisturiser, morning and evening\n` +
-    `• SPF 30–50+ minimum, every morning — this is non-negotiable for ${concern}\n\n` +
-    `<b>Phase 2 — Target (Weeks 5–10)</b>\n`
-
-  if (isPregnant) {
-    text +=
-      `• Limited options during pregnancy/breastfeeding — azelaic acid and physical SPF are the safest actives\n` +
-      `• Avoid: retinol, high-dose salicylic acid, hydroquinone, benzoyl peroxide at high concentration\n` +
-      `• Consult your OB/GYN before introducing any active ingredient\n`
-  } else if (hasBlCream) {
-    text +=
-      `• Introduce actives slowly once barrier is restored — start with niacinamide (barrier-stabilising)\n` +
-      `• Avoid all bleaching-category actives; focus on natural brighteners (vitamin C, alpha-arbutin)\n` +
-      `• Introduce one active at a time, wait 2 weeks between each new addition\n`
-  } else {
-    text +=
-      `• Once barrier is stable, introduce a targeted active specific to ${concern}\n` +
-      `• Add one new product at a time (minimum 2-week wait before the next)\n` +
-      `• Patch test every new product on your inner arm before full-face application\n`
-  }
-
-  text +=
-    `\n<b>Lifestyle Adjustments</b>\n` +
-    `• Aim for at least 2 litres of water daily\n` +
-    `• Reduce dairy and high-sugar foods — these directly worsen most skin concerns\n` +
-    `• Protect your sleep — 7–9 hours is when skin repair happens\n` +
-    `• Manage stress: consistent exercise, breathwork, or journaling all show measurable impact on skin\n`
-
-  if (hasHormonal) {
-    text +=
-      `\n⚠️ <b>Important:</b> With a hormonal condition present, topical products alone will have limited effect. ` +
-      `Address skin AND hormonal health in parallel for lasting results. Speak with your doctor about systemic support.\n`
-  }
-
-  text +=
-    `\n─────────────────────\n` +
-    `This is your framework. For the specific products matched to your skin type, budget, and concern — reply with your next step:\n\n` +
-    `👉 <b>PRODUCT</b> — curated product quote (reviewed by our team before sending)\n` +
-    `👉 <b>HUMAN CONSULT</b> — speak directly with a MICAHSKIN specialist\n` +
-    `👉 <b>ACADEMY</b> — deep skincare education + brand-building programme`
-
-  return text
 }
 
 // ── Consultation lookup ───────────────────────────────────────────────────────
@@ -450,15 +272,24 @@ async function handleDeepConsultReply(lead, text, chatId) {
       ).catch(() => {})
     }
 
-    // Stage 10 — Assessment
-    const assessmentText = buildAssessment(lead, updatedAnswers, redFlags)
-    await sendTelegramToUser(chatId, assessmentText, LEAD_BOT_TOKEN)
-      .catch(err => console.error('[DeepConsult] assessment send failed:', err.message))
+    // Stage 10 — INTERNAL assessment only. The customer is told it is under review;
+    // delivery happens solely through an explicit admin send (skinAssessmentService).
+    let assessmentText = null
+    try {
+      const { createFromConsultation } = require('./skinAssessmentService')
+      const created = await createFromConsultation(lead.id, consultation.id)
+      assessmentText = created.customerText
+    } catch (err) {
+      console.error('[DeepConsult] internal assessment creation failed:', err.message)
+      sendTelegramMessage(`⚠️ <b>Assessment generation failed</b> for ${lead.fullName} (consult ...${consultation.id.slice(-8)}). Review the consultation manually.`).catch(() => {})
+    }
 
-    // Stage 11 — Protocol
-    const protocolText = buildProtocol(lead, updatedAnswers, redFlags)
-    await sendTelegramToUser(chatId, protocolText, LEAD_BOT_TOKEN)
-      .catch(err => console.error('[DeepConsult] protocol send failed:', err.message))
+    await sendTelegramToUser(
+      chatId,
+      `✅ <b>Thank you — your consultation is complete.</b>\n\n` +
+      `Every MICAHSKIN assessment is reviewed by our team before it is shared with you. We will message you here when it is ready, or if we need any more information.`,
+      LEAD_BOT_TOKEN
+    ).catch(err => console.error('[DeepConsult] completion notice failed:', err.message))
 
     // Mark completed
     await prisma.deepConsultation.update({

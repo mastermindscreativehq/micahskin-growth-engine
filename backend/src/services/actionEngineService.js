@@ -77,115 +77,6 @@ function shouldSendCourseOffer(lead) {
 
 // ── Message builders ──────────────────────────────────────────────────────────
 
-// Maps primaryConcern → plain-language cause description used in the diagnosis message
-const LIKELY_CAUSE_MAP = {
-  acne:             'excess oil production and blocked pores',
-  hyperpigmentation:'sun exposure and post-inflammatory discolouration',
-  dry_skin:         'insufficient moisture retention and a weakened skin barrier',
-  oily_skin:        'overactive sebaceous glands and hormonal activity',
-  sensitivity:      'a disrupted skin barrier and repeated exposure to irritants',
-  stretch_marks:    'rapid skin changes and reduced collagen elasticity',
-  body_care:        'neglected skin care and environmental damage to the skin surface',
-  routine_building: 'the absence of a consistent, targeted routine',
-  eczema:           'chronic skin barrier dysfunction and inflammatory responses',
-  unknown:          'internal and external skin stressors',
-}
-
-/**
- * T+1h — Personalised diagnosis message (human-style).
- * Reads from lead.diagnosis / lead.routine (clinical JSON fields).
- * Does NOT use diagnosisSummary — that field is operator-only CRM display text.
- *
- * @param {object} lead
- * @returns {string|null}
- */
-function buildDiagnosisMessage(lead) {
-  const firstName = lead.fullName ? lead.fullName.split(' ')[0] : 'there'
-
-  const diag    = lead.diagnosis || {}
-  const routine = lead.routine   || {}
-
-  const assessmentText = diag.text || null
-  const notes   = Array.isArray(diag.notes)      ? diag.notes      : []
-  const morning = Array.isArray(routine.morning) ? routine.morning : []
-  const night   = Array.isArray(routine.night)   ? routine.night   : []
-
-  if (!assessmentText && morning.length === 0 && night.length === 0) return null
-
-  const hasPhotos   = lead.imageUploadStatus === 'uploaded' && (lead.imageUploadCount || 0) > 0
-  const likelyCause = LIKELY_CAUSE_MAP[lead.primaryConcern] || LIKELY_CAUSE_MAP.unknown
-
-  // Build up to 3 bullet observations from clinical data
-  const observations = []
-  if (assessmentText) observations.push(assessmentText)
-  for (const note of notes) {
-    if (observations.length >= 3) break
-    if (note && note !== assessmentText) observations.push(note)
-  }
-  if (observations.length < 2 && lead.telegramSkinType) {
-    const st = lead.telegramSkinType
-    observations.push(
-      `${st.charAt(0).toUpperCase() + st.slice(1)} skin type detected — your routine must account for this specifically.`
-    )
-  }
-  if (observations.length < 3 && lead.primaryConcern && lead.primaryConcern !== 'unknown') {
-    observations.push(
-      `Primary concern is ${lead.primaryConcern.replace(/_/g, ' ')} — this requires a targeted, consistent approach.`
-    )
-  }
-
-  const lines = []
-
-  lines.push(`Hi ${firstName},`)
-  lines.push('')
-
-  if (hasPhotos) {
-    lines.push(`Based on what you shared and the photos you uploaded, here's what we're seeing:`)
-  } else {
-    lines.push(`Based on what you shared, here's what we're seeing:`)
-  }
-
-  lines.push('')
-  observations.slice(0, 3).forEach(obs => lines.push(`• ${obs}`))
-
-  lines.push('')
-  lines.push(`<b>What this means:</b>`)
-  lines.push(
-    `Your skin is currently reacting to ${likelyCause} and needs proper correction, not random products.`
-  )
-
-  lines.push('')
-  lines.push(`<b>Recommended approach:</b>`)
-  lines.push(`We'll focus on:`)
-  lines.push(`1. Repair`)
-  lines.push(`2. Treatment`)
-  lines.push(`3. Protection`)
-
-  if (morning.length > 0) {
-    lines.push('')
-    lines.push(`<b>Morning routine:</b>`)
-    morning.forEach((step, i) => lines.push(`${i + 1}. ${step}`))
-  }
-
-  if (night.length > 0) {
-    lines.push('')
-    lines.push(`<b>Night routine:</b>`)
-    night.forEach((step, i) => lines.push(`${i + 1}. ${step}`))
-  }
-
-  lines.push('')
-  lines.push(`We'll guide you step by step to fix this properly.`)
-  lines.push('')
-  lines.push(`If you have any questions about your skin, feel free to ask before choosing a product.`)
-
-  lines.push('')
-  lines.push(`Reply:`)
-  lines.push(`<b>PRODUCT</b> – to get your full routine and product quote`)
-  lines.push(`<b>CONSULT</b> – for 1-on-1 guidance`)
-  lines.push(`<b>ACADEMY</b> – to learn skincare deeply`)
-
-  return lines.join('\n')
-}
 
 /**
  * T+24h — Gentle check-in message after the routine has been shared.
@@ -201,47 +92,38 @@ function buildCheckInMessage(lead) {
 
   return (
     `Hi ${firstName} 👋\n\n` +
-    `Just checking in — have you been able to start ${routineName} we shared?\n\n` +
+    `Just checking in — have you been able to start ${routineName} from your reviewed assessment?\n\n` +
     `Any tightness, irritation, early improvements, or questions? ` +
     `Reply here and I'll help you adjust.`
   )
 }
 
 /**
- * T+3d — Targeted product recommendation.
- * Prefers enriched recommendedProductsText over raw products JSON.
+ * T+3d — Product suggestions taken ONLY from an approved + sent skin assessment's
+ * catalogue matches (verified names, prices, ingredients). Cosmetic framing, no claims.
  *
  * @param {object} lead
+ * @param {Array} matches  assessment.productMatches
  * @returns {string|null}
  */
-function buildProductRecommendationMessage(lead) {
-  const firstName = lead.fullName.split(' ')[0]
-  const concern   = lead.primaryConcern
-    ? lead.primaryConcern.replace(/_/g, ' ')
-    : 'your skin concern'
-
-  // Enriched path
-  if (lead.recommendedProductsText) {
-    return (
-      `Hi ${firstName} ✨\n\n` +
-      `For faster results with ${concern}, here are the specific products our team recommends:\n\n` +
-      `${lead.recommendedProductsText}\n\n` +
-      `These are matched to your skin type and concern. ` +
-      `Reply if you need help getting them or adding them to your routine.`
-    )
-  }
-
-  // Clinical fallback
-  const products = lead.products?.recommendations || []
-  if (products.length === 0) return null
-
-  const lines = products.map((p, i) => `${i + 1}. ${p}`).join('\n')
+function buildProductRecommendationMessage(lead, matches) {
+  const list = Array.isArray(matches) ? matches.slice(0, 4) : []
+  if (list.length === 0) return null
+  const esc = (v) => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  const firstName = esc((lead.fullName || 'there').split(' ')[0])
+  const lines = list.map((m, i) => {
+    const parts = [`${i + 1}. <b>${esc(m.name)}</b>`]
+    if (m.brand) parts.push(` (${esc(m.brand)})`)
+    if (m.price != null && m.price !== '') parts.push(` — ₦${esc(Number(m.price).toLocaleString('en-NG'))}`)
+    const ing = Array.isArray(m.keyIngredients) ? m.keyIngredients.slice(0, 3).join(', ') : ''
+    if (ing) parts.push(`\n   Key ingredients: ${esc(ing)}`)
+    return parts.join('')
+  }).join('\n')
   return (
     `Hi ${firstName} ✨\n\n` +
-    `For faster, more targeted results, here are our recommended products for your skin:\n\n` +
+    `From the skincare assessment our team reviewed for you, these products from our catalogue may suit your routine:\n\n` +
     `${lines}\n\n` +
-    `These are matched to your exact skin type and concern. ` +
-    `Reply if you'd like guidance on where to get them.`
+    `These are cosmetic suggestions, not medical advice. Reply <b>PRODUCT</b> for a reviewed quote.`
   )
 }
 
@@ -353,14 +235,14 @@ function evaluateNextActionForLead(lead) {
   const needsManualConsult =
     lead.urgencyLevel === 'high' || lead.nextBestAction === 'manual_consult'
 
-  // A. Diagnosis
+  // A. Assessment review hand-off (never a customer send)
   if (
     lead.diagnosedAt &&
     lead.diagnosisSendAfter &&
     new Date(lead.diagnosisSendAfter) <= now &&
     !lead.diagnosisSent
   ) {
-    return { action: 'diagnosis', blocked: false, reason: null }
+    return { action: 'assessment_review', blocked: false, reason: null }
   }
 
   // B. Check-in (requires diagnosis already sent)
@@ -462,15 +344,17 @@ async function _logAction(leadId, chatId, actionType, sendResult) {
 // ── Send workers ──────────────────────────────────────────────────────────────
 
 /**
- * A. Diagnosis sends — T+1h after intake_complete.
+ * A. Diagnosis stage — T+1h after intake_complete.
+ * GATED: the engine never builds or sends a diagnosis, routine or protocol. A due lead is
+ * handed to the dermatology review pipeline (skin_assessments -> pending_review, or
+ * escalated by safety screening). Delivery happens only after admin approval, through
+ * skinAssessmentService.sendAssessment. diagnosisSent stays false until that real send.
  */
 async function _processDiagnosisSends() {
   const now = new Date()
+  const { createFromLeadIntake } = require('./skinAssessmentService')
 
-  // Support both new leads (diagnosisStatus='pending') and old leads (null) for backward compat.
-  // diagnosisSent:false is the atomic dedup guard; diagnosisStatus narrows to unsent ones.
-  // Gate: imageUploadStatus='pending' means the lead is still in the awaiting_images stage —
-  //       do not send diagnosis until they upload photos or type SKIP (null = pre-image-feature lead).
+  // imageUploadStatus='pending' = still in the awaiting_images stage (null = pre-image-feature lead).
   const leads = await prisma.lead.findMany({
     where: {
       diagnosedAt:        { not: null },
@@ -485,72 +369,28 @@ async function _processDiagnosisSends() {
     },
   })
 
-  if (leads.length > 0) {
-    console.log(`[Diagnosis] ${leads.length} lead(s) pending — checking dueAt`)
-  }
-
   for (const lead of leads) {
-    if (lead.status === 'closed') {
-      console.log(`[ActionEngine] skipped diagnosis (lead closed) → ${lead.id}`)
-      continue
-    }
+    if (lead.status === 'closed') continue
 
-    // Atomic claim
+    // Atomic claim: pending/null -> pending_review (never sets diagnosisSent).
     const claimed = await prisma.lead.updateMany({
-      where: { id: lead.id, diagnosisSent: false },
-      data:  { diagnosisSent: true },
+      where: { id: lead.id, diagnosisSent: false, OR: [{ diagnosisStatus: 'pending' }, { diagnosisStatus: null }] },
+      data:  { diagnosisStatus: 'pending_review' },
     })
-    if (claimed.count === 0) continue  // another process claimed it first
-
-    console.log(`[ActionEngine] evaluating lead ${lead.id} (${lead.fullName}) for diagnosis`)
+    if (claimed.count === 0) continue
 
     try {
-      const msg = buildDiagnosisMessage(lead)
-      if (!msg) {
-        console.warn(`[ActionEngine] skipped diagnosis (no data) → ${lead.id}`)
-        await prisma.lead.update({
-          where: { id: lead.id },
-          data:  { diagnosisStatus: 'skipped', lastActionType: 'diagnosis', lastActionAt: now },
-        })
-        continue
-      }
-
-      console.log(
-        `[ActionEngine] diagnosis payload | lead=${lead.id} | chars=${msg.length} | ` +
-        `sections=assessment:${!!lead.diagnosis?.text},morning:${Array.isArray(lead.routine?.morning)&&lead.routine.morning.length>0},` +
-        `night:${Array.isArray(lead.routine?.night)&&lead.routine.night.length>0},` +
-        `products:${Array.isArray(lead.products?.recommendations)&&lead.products.recommendations.length>0},` +
-        `notes:${Array.isArray(lead.diagnosis?.notes)&&lead.diagnosis.notes.length>0}`
-      )
-      console.log(`[Diagnosis] sent | leadId=${lead.id} imageStatus=${lead.imageUploadStatus || 'none'} imageCount=${lead.imageUploadCount || 0}`)
-      console.log(`[ActionEngine] sending diagnosis → lead=${lead.id} chatId=${lead.telegramChatId}`)
-      const result = await sendTelegramToUser(lead.telegramChatId, msg, LEAD_BOT_TOKEN)
-      if (!result.success && !result.skipped) throw new Error(JSON.stringify(result.error) || 'telegram send failed')
-
+      const { created } = await createFromLeadIntake(lead.id)
       await prisma.lead.update({
         where: { id: lead.id },
-        data:  {
-          diagnosisSentAt:     now,
-          diagnosisStatus:     'sent',
-          lastActionType:      'diagnosis',
-          lastActionAt:        now,
-          actionBlockedReason: null,
-          telegramStage:       'diagnosis_sent',
-        },
+        data:  { lastActionType: 'assessment_queued_for_review', lastActionAt: now, actionBlockedReason: null },
       })
-      await _logAction(lead.id, lead.telegramChatId, 'diagnosis', result)
-      console.log(`[Diagnosis] sent | lead=${lead.fullName} (${lead.id})`)
-
+      console.log(`[ActionEngine] assessment ${created ? 'queued' : 'already exists'} for review → ${lead.id}`)
     } catch (err) {
-      console.error(`[ActionEngine] diagnosis FAILED for ${lead.id}:`, err.message)
-      await prisma.lead.update({
-        where: { id: lead.id },
-        data:  {
-          diagnosisSent:   false,  // revert claim so next tick retries
-          diagnosisStatus: 'failed',
-          lastActionType:  'diagnosis',
-          lastActionAt:    now,
-        },
+      console.error(`[ActionEngine] assessment queueing FAILED for ${lead.id}:`, err.message)
+      await prisma.lead.updateMany({
+        where: { id: lead.id, diagnosisStatus: 'pending_review', diagnosisSent: false },
+        data:  { diagnosisStatus: 'pending' },  // release the claim so the next tick retries
       }).catch(() => {})
     }
   }
@@ -704,7 +544,12 @@ async function _processProductRecos() {
     console.log(`[ActionEngine] evaluating lead ${lead.id} (${lead.fullName}) for product reco`)
 
     try {
-      const msg = buildProductRecommendationMessage(lead)
+      // Only products from an APPROVED + SENT assessment may be recommended. Legacy
+      // lead.recommendedProductsText / lead.products are unreviewed and never sent.
+      const sent = (await prisma.skinAssessment.findMany({ where: { leadId: lead.id, status: 'sent' } }))
+        .filter((a) => !a.escalationRequired)
+        .sort((a, b) => new Date(b.sentAt || 0) - new Date(a.sentAt || 0))[0]
+      const msg = sent ? buildProductRecommendationMessage(lead, sent.productMatches) : null
       if (!msg) {
         console.warn(`[ActionEngine] skipped product reco (no product data) → ${lead.id}`)
         await prisma.lead.update({
@@ -1068,7 +913,8 @@ module.exports = {
   evaluateNextActionForLead,
   shouldSendConsultOffer,
   shouldSendCourseOffer,
-  buildDiagnosisMessage,
+  _processDiagnosisSends,  // exported for tests
+  _processProductRecos,    // exported for tests
   buildCheckInMessage,
   buildProductRecommendationMessage,
   buildAcademyOfferMessage,

@@ -1,0 +1,28 @@
+'use strict'
+
+const path = require('path')
+const { createFakePrisma } = require('./fakePrisma')
+
+const src = (f) => path.join(__dirname, '..', '..', 'src', f)
+const stub = (f, exports) => {
+  const idp = require.resolve(src(f))
+  require.cache[idp] = { id: idp, filename: idp, loaded: true, exports }
+}
+
+/** Installs the fake prisma + recording channel stubs. Call BEFORE requiring any service. */
+function setup() {
+  process.env.SESSION_SECRET = process.env.SESSION_SECRET || 'test-secret'
+  const prisma = createFakePrisma()
+  const sent = { telegram: [], email: [], whatsapp: [] }
+  const behaviour = { telegram: { success: true }, email: { success: true }, whatsapp: { success: true } }
+  stub('lib/prisma.js', prisma)
+  stub('services/telegramService.js', {
+    sendTelegramToUser: async (chatId, text) => { sent.telegram.push({ chatId, text }); return behaviour.telegram },
+    sendTelegramMessage: async () => ({}),
+  })
+  stub('services/emailService.js', { sendEmail: async (a) => { sent.email.push(a); return behaviour.email } })
+  stub('services/whatsappService.js', { sendWhatsAppText: async (a) => { sent.whatsapp.push(a); return behaviour.whatsapp } })
+  return { prisma, sent, behaviour, src }
+}
+
+module.exports = { setup }

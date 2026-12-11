@@ -39,6 +39,8 @@ import OutreachQueuePanel from './OutreachQueuePanel.jsx'
 import ContentIntelligencePanel from './ContentIntelligencePanel.jsx'
 import MarketSignalsPanel from './MarketSignalsPanel.jsx'
 import BundlesPanel from './BundlesPanel.jsx'
+import { SkinReviewQueue } from './DermatologyPanel.jsx'
+import AdminUsersPanel from './AdminUsersPanel.jsx'
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -3866,6 +3868,7 @@ function ProductsTab() {
 const TABS = [
   { id: 'outreach',  label: 'Outreach Queue' },
   { id: 'command',   label: 'Command Center' },
+  { id: 'skinreview', label: 'Skin Reviews' },
   { id: 'overview',  label: 'Overview' },
   { id: 'leads',     label: 'Leads' },
   { id: 'academy',   label: 'Academy' },
@@ -3874,10 +3877,12 @@ const TABS = [
   { id: 'bundles',   label: 'Bundles' },
   { id: 'content',   label: 'Content Intel' },
   { id: 'market',    label: 'Market Signals' },
+  { id: 'admins',    label: 'Admin Users', superOnly: true },
 ]
 
-export default function AdminDashboard({ onBack, onLogout }) {
+export default function AdminDashboard({ onBack, onLogout, role }) {
   const [activeTab, setActiveTab] = useState('outreach')
+  const tabs = TABS.filter((t) => !t.superOnly || role === 'super_admin')
 
   return (
     <div className="min-h-screen bg-gray-50">
@@ -3907,7 +3912,7 @@ export default function AdminDashboard({ onBack, onLogout }) {
         {/* Tab nav */}
         <div className="mx-auto max-w-6xl px-4 overflow-x-auto">
           <nav className="flex gap-1 min-w-max">
-            {TABS.map((tab) => (
+            {tabs.map((tab) => (
               <button
                 key={tab.id}
                 onClick={() => setActiveTab(tab.id)}
@@ -3928,6 +3933,8 @@ export default function AdminDashboard({ onBack, onLogout }) {
       <main className="mx-auto max-w-6xl px-3 sm:px-4 py-5 sm:py-8">
         {activeTab === 'outreach'  && <OutreachQueuePanel />}
         {activeTab === 'command'   && <CommandCenterPanel />}
+        {activeTab === 'skinreview' && <SkinReviewQueue />}
+        {activeTab === 'admins' && role === 'super_admin' && <AdminUsersPanel />}
         {activeTab === 'overview'  && <OverviewTab />}
         {activeTab === 'leads'     && <LeadsTab />}
         {activeTab === 'academy'   && <AcademyTab />}

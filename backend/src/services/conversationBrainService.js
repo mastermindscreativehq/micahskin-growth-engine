@@ -380,19 +380,21 @@ function buildProductContextualReply(lead, intent) {
     ? ` and ${lead.telegramSkinType} skin`
     : ''
   const budget    = lead.telegramBudget || null
-  const products  = lead.recommendedProductsText || null
+  // Legacy lead.recommendedProductsText is unreviewed and never echoed; reviewed matches
+  // only reach customers through the approved assessment / reviewed quote.
+  const products  = null
 
   let intro = ''
   if (intent === 'product_buying_intent') {
-    intro = `Here are the exact products for your ${concern}${skinType}, ${firstName}:\n\n`
+    intro = `Happy to help with products for your ${concern}${skinType}, ${firstName}.\n\n`
   } else {
-    intro = `Based on your ${concern}${skinType}, here's what to use:\n\n`
+    intro = `Based on your ${concern}${skinType}, here are general product types to look for:\n\n`
   }
 
   const productSection = products
-    ? `<b>Your personalised product set:</b>\n${products}\n\n`
+    ? ''
     : (
-      `I don't have your full product list stored here, but based on your concern I'd focus on:\n` +
+      `Our team prepares a reviewed product list and quote for you. In the meantime, general product types to look for:\n` +
       `• A gentle, non-stripping cleanser\n` +
       `• A targeted treatment serum for ${concern}\n` +
       `• A hydrating moisturiser suited to ${lead.telegramSkinType || 'your'} skin\n` +

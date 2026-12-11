@@ -213,10 +213,14 @@ model Lead {
   followUpLogs        FollowUpLog[]
   timeline            LeadTimeline[]
   funnelEvents        FunnelEvent[]
+  skinConcerns        LeadSkinConcern[]
+  skinAssessments     SkinAssessment[]
 
   @@index([funnelType])
   @@index([conversationPath])
   @@index([resellerIntent])
+  @@index([createdAt])
+  @@index([sourcePlatform])
   @@map("leads")
 }
 
@@ -250,10 +254,47 @@ model LeadSkinImage {
   uploadedAt           DateTime @default(now())
   status               String   @default("uploaded") // uploaded | reviewed | rejected
   notes                String?
+  // Vision analysis (non-diagnostic observations + risk flags). Null until analysed.
+  analysisStatus       String? // done | failed
+  analysis             Json?
+  analyzedAt           DateTime?
+  analysisModel        String?
   lead                 Lead     @relation(fields: [leadId], references: [id])
 
   @@index([leadId])
   @@map("lead_skin_images")
+}
+
+// Individual admin identities. role: super_admin | skincare_admin | clinical_reviewer
+model AdminUser {
+  id           String    @id @default(cuid())
+  email        String    @unique
+  name         String
+  role         String
+  passwordHash String
+  isActive     Boolean   @default(true)
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@map("admin_users")
+}
+
+// Append-only record of admin actions that are not assessment events (logins, user management, concern edits, image analysis).
+model AdminAuditEvent {
+  id         String   @id @default(cuid())
+  adminId    String?
+  actor      String
+  role       String?
+  action     String
+  targetType String?
+  targetId   String?
+  meta       Json?
+  createdAt  DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([adminId, createdAt])
+  @@map("admin_audit_events")
 }
 
 model SkincareProduct {
@@ -1121,4 +1162,138 @@ model WinningHook {
   @@index([painCategory])
   @@index([isActive])
   @@map("winning_hooks")
+}
+
+// ── Dermatology Intelligence ─────────────────────────────────────────────────
+// Canonical taxonomy lives in src/config/skinConcernTaxonomy.js and is upserted by
+// skinConcernService.syncTaxonomy(). These are concern categories / reported or
+// suspected conditions — never confirmed diagnoses.
+
+model SkinConcernCategory {
+  id        String        @id @default(cuid())
+  slug      String        @unique
+  name      String
+  sortOrder Int           @default(0)
+  concerns  SkinConcern[]
+
+  @@map("skin_concern_categories")
+}
+
+model SkinConcern {
+  id                  String              @id @default(cuid())
+  slug                String              @unique
+  name                String
+  categoryId          String
+  description         String?
+  concernType         String // cosmetic | medical | urgent
+  clinicianEscalation Boolean             @default(false)
+  safetyGuidance      String?
+  isActive            Boolean             @default(true)
+  sortOrder           Int                 @default(0)
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime            @updatedAt
+  category            SkinConcernCategory @relation(fields: [categoryId], references: [id])
+  leadConcerns        LeadSkinConcern[]
+
+  @@index([categoryId])
+  @@map("skin_concerns")
+}
+
+// Many-to-many Lead <-> SkinConcern. Removal is soft (removedAt) to keep history.
+model LeadSkinConcern {
+  id         String      @id @default(cuid())
+  leadId     String
+  concernId  String
+  source     String // customer_reported | ai_detected | admin_confirmed
+  isPrimary  Boolean     @default(false)
+  // = leadId while this row is the lead's active primary, else NULL. The unique
+  // constraint therefore guarantees at most one active primary per lead in the DB.
+  primaryKey String?     @unique
+  // low | medium keyword-match strength for ai_detected rows. NOT medical certainty.
+  confidence String?
+  note       String? // short customer description for the "Other" concern
+  // Provenance (census). origin: null = recorded live by the app, 'reconciled' = mapped from pre-existing lead data.
+  origin       String?
+  originField  String? // e.g. lead.skinConcern | lead.telegramConcern | lead.primaryConcern | lead.message | consultation.answers
+  recordedAt   DateTime? // when the customer/system originally recorded it (null = createdAt)
+  reconciledAt DateTime?
+  removedAt  DateTime?
+  removedBy  String?
+  createdAt  DateTime    @default(now())
+  updatedAt  DateTime    @updatedAt
+  lead       Lead        @relation(fields: [leadId], references: [id])
+  concern    SkinConcern @relation(fields: [concernId], references: [id])
+
+  @@unique([leadId, concernId, source])
+  @@index([concernId, removedAt])
+  @@index([leadId, removedAt])
+  @@index([createdAt])
+  @@index([recordedAt])
+  @@map("lead_skin_concerns")
+}
+
+// AI-generated cosmetic assessment. Never delivered without explicit admin send.
+// status: draft | pending_review | needs_information | escalated | approved | rejected | sent
+model SkinAssessment {
+  id                 String                   @id @default(cuid())
+  leadId             String
+  consultationId     String?                  @unique
+  status             String                   @default("pending_review")
+  version            Int                      @default(1)
+  channel            String                   @default("telegram")
+  report             Json // structured report (reported / observed / explanations / limits / care / ...)
+  customerText       String // editable customer-facing text
+  adminNotes         String? // internal only — never sent
+  safetyFlags        String[]
+  escalationRequired Boolean                  @default(false)
+  productMatches     Json                     @default("[]")
+  missingInfo        String[]
+  approvedVersion    Int?
+  approvedBy         String?
+  approvedAt         DateTime?
+  sentAt             DateTime?
+  createdAt          DateTime                 @default(now())
+  updatedAt          DateTime                 @updatedAt
+  lead               Lead                     @relation(fields: [leadId], references: [id])
+  events             SkinAssessmentEvent[]
+  deliveries         SkinAssessmentDelivery[]
+
+  @@index([leadId])
+  @@index([status, createdAt])
+  @@map("skin_assessments")
+}
+
+model SkinAssessmentEvent {
+  id           String         @id @default(cuid())
+  assessmentId String
+  action       String
+  fromStatus   String?
+  toStatus     String?
+  actor        String // system | admin:<session-hash>
+  version      Int
+  meta         Json?
+  createdAt    DateTime       @default(now())
+  assessment   SkinAssessment @relation(fields: [assessmentId], references: [id])
+
+  @@index([assessmentId, createdAt])
+  @@map("skin_assessment_events")
+}
+
+model SkinAssessmentDelivery {
+  id             String         @id @default(cuid())
+  assessmentId   String
+  kind           String // report | info_request
+  version        Int
+  channel        String // telegram | email | whatsapp
+  status         String // pending | sent | failed
+  sentBy         String
+  message        String? // only stored for info_request
+  error          String?
+  idempotencyKey String         @unique
+  sentAt         DateTime?
+  createdAt      DateTime       @default(now())
+  assessment     SkinAssessment @relation(fields: [assessmentId], references: [id])
+
+  @@index([assessmentId])
+  @@map("skin_assessment_deliveries")
 }

@@ -223,12 +223,11 @@ function buildProductOfferMessage(lead, opts = {}) {
       `Based on what you shared about ${concern}, here's what I'd recommend specifically:`
   } else {
     intro =
-      `Based on your skin profile and what you've shared about ${concern}, here are the exact products I'd suggest:`
+      `Based on what you've shared about ${concern}, our team can prepare a reviewed product list and quote for you.`
   }
 
-  const productSection = lead.recommendedProductsText
-    ? `\n\n<b>Your personalised product set:</b>\n${lead.recommendedProductsText}`
-    : ''
+  // Legacy lead.recommendedProductsText is unreviewed and never sent to customers.
+  const productSection = ''
 
   const budgetNote = lead.telegramBudget
     ? `\n\nThese are matched to your ${lead.telegramBudget} budget range.`

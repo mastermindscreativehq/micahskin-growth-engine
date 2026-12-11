@@ -1,74 +1,96 @@
 const { Router } = require('express')
+const adminAuth = require('../services/adminAuthService')
 
 const router = Router()
 
+const fail = (res, err) => res.status(err.status || 500).json({ success: false, message: err.status ? err.message : 'Request failed' })
+
 /**
  * POST /api/auth/login
- * Body: { password: string }
- *
- * Validates the submitted password against the ADMIN_PASSWORD env var.
- * The password is NEVER sent back to the client — only a success/failure flag.
- * On success, sets req.session.authenticated = true (HTTP-only cookie session).
- *
- * REQUIRED ENV VAR: ADMIN_PASSWORD — set this in backend/.env
+ * Body: { email, password }  -> individual admin account (preferred)
+ *       { password }         -> legacy shared ADMIN_PASSWORD, accepted ONLY while no active individual
+ *                               admin account exists (bootstrap / pre-migration). Once any account exists
+ *                               the shared password stops working so every action is attributable.
+ * The password is never echoed. On success the session carries only { id } of the admin; the role is
+ * re-read from the database on every request.
  */
-router.post('/login', (req, res) => {
-  // DEBUG — safe to leave in place; never logs the actual password value
-  console.log('[auth/login] body keys:', Object.keys(req.body || {}))
-  console.log('[auth/login] ADMIN_PASSWORD set:', !!process.env.ADMIN_PASSWORD)
-  if (process.env.ADMIN_PASSWORD) {
-    console.log('[auth/login] ADMIN_PASSWORD length:', process.env.ADMIN_PASSWORD.length)
+router.post('/login', async (req, res) => {
+  const { email, password } = req.body || {}
+  try {
+    if (email) {
+      const user = await adminAuth.authenticate(email, password)
+      if (!user) {
+        await adminAuth.audit({ sessionID: req.sessionID }, 'login_failed', { meta: { email: String(email).slice(0, 120).toLowerCase() } })
+        return res.status(401).json({ success: false, message: 'Invalid email or password' })
+      }
+      req.session.authenticated = true
+      req.session.admin = { id: user.id }
+      req.admin = { id: user.id, role: user.role }
+      await adminAuth.audit(req, 'login', { targetType: 'admin_user', targetId: user.id })
+      return res.json({ success: true, role: user.role, name: user.name })
+    }
+
+    // Legacy shared password.
+    if ((await adminAuth.activeUserCount()) > 0) {
+      return res.status(401).json({ success: false, message: 'Sign in with your email and password' })
+    }
+    const adminPassword = (process.env.ADMIN_PASSWORD || '').trim()
+    if (!adminPassword) {
+      console.error('❌ ADMIN_PASSWORD env var is not set — legacy admin login is disabled')
+      return res.status(500).json({ success: false, message: 'Server misconfiguration: ADMIN_PASSWORD not set' })
+    }
+    adminAuth.throttleCheck('legacy')
+    if (!password || password !== adminPassword) {
+      adminAuth.throttleFail('legacy')
+      return res.status(401).json({ success: false, message: 'Invalid password' })
+    }
+    adminAuth.throttleClear('legacy')
+    req.session.authenticated = true
+    req.session.admin = undefined
+    await adminAuth.audit({ sessionID: req.sessionID, admin: { role: 'super_admin' } }, 'bootstrap_login')
+    return res.json({ success: true, role: 'super_admin', legacy: true })
+  } catch (err) {
+    return fail(res, err)
   }
-
-  const { password } = req.body
-
-  // REQUIRED: set ADMIN_PASSWORD in backend/.env before using this endpoint.
-  // Trim guards against Railway env vars saved with accidental leading/trailing whitespace.
-  const adminPassword = (process.env.ADMIN_PASSWORD || '').trim()
-
-  if (!adminPassword) {
-    console.error('❌ ADMIN_PASSWORD env var is not set — admin login is disabled')
-    return res.status(500).json({ success: false, message: 'Server misconfiguration: ADMIN_PASSWORD not set' })
-  }
-
-  if (!password || password !== adminPassword) {
-    console.warn('[auth/login] password mismatch — received length:', (password || '').length)
-    return res.status(401).json({ success: false, message: 'Invalid password' })
-  }
-
-  // Mark session as authenticated; express-session signs and stores this server-side
-  req.session.authenticated = true
-  return res.json({ success: true })
 })
 
-/**
- * POST /api/auth/logout
- *
- * Destroys the server-side session and clears the session cookie.
- */
-router.post('/logout', (req, res) => {
+/** POST /api/auth/logout — destroys the server-side session and clears the cookie. */
+router.post('/logout', async (req, res) => {
+  const principal = await adminAuth.principalOf(req).catch(() => null)
+  if (principal?.id) { req.admin = principal; await adminAuth.audit(req, 'logout') }
   req.session.destroy((err) => {
-    if (err) {
-      return res.status(500).json({ success: false, message: 'Logout failed' })
-    }
-    // Clear the cookie on the client too
+    if (err) return res.status(500).json({ success: false, message: 'Logout failed' })
     res.clearCookie('sid')
     return res.json({ success: true })
   })
 })
 
-/**
- * GET /api/auth/me
- *
- * Returns 200 + { authenticated: true } if the session is valid.
- * Returns 401 + { authenticated: false } if not.
- * Used by the frontend to check login state on page load without re-entering password.
- */
-router.get('/me', (req, res) => {
-  if (req.session && req.session.authenticated) {
-    return res.json({ success: true, authenticated: true })
+/** GET /api/auth/me — session check plus the caller's role and permissions (for hiding unavailable UI). */
+router.get('/me', async (req, res) => {
+  try {
+    const p = await adminAuth.principalOf(req)
+    if (!p) return res.status(401).json({ success: false, authenticated: false })
+    return res.json({
+      success: true, authenticated: true,
+      role: p.role, name: p.name, email: p.email, legacy: p.legacy, permissions: adminAuth.permissionsFor(p.role),
+    })
+  } catch (err) {
+    return fail(res, err)
   }
-  return res.status(401).json({ success: false, authenticated: false })
+})
+
+/** POST /api/auth/change-password { current, next } — individual accounts only. */
+router.post('/change-password', async (req, res) => {
+  try {
+    const p = await adminAuth.principalOf(req)
+    if (!p || !p.id) return res.status(401).json({ success: false, message: 'Sign in with an individual admin account' })
+    await adminAuth.changeOwnPassword(p.id, req.body?.current, req.body?.next)
+    req.admin = p
+    await adminAuth.audit(req, 'password_changed', { targetType: 'admin_user', targetId: p.id })
+    return res.json({ success: true })
+  } catch (err) {
+    return fail(res, err)
+  }
 })
 
 module.exports = router
