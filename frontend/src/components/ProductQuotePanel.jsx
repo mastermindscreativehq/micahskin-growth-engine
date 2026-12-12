@@ -437,6 +437,19 @@ function QuoteCard({ quote, onRefresh, leadId, lead, canApprove }) {
         )}
       </div>
 
+      {/* Customer-requested revision (created from Telegram "Adjust My Products") */}
+      {(() => {
+        const m = /^\[customer-revision of:(\S+) budget:(\d+|none)\]/.exec(quote.notes || '')
+        if (!m) return null
+        return (
+          <div className="rounded border border-amber-200 bg-amber-50 px-2 py-1.5 text-xs text-amber-800">
+            <span className="font-semibold">Customer-requested changes</span> to quote …{m[1].slice(-8)} ·{' '}
+            Preferred budget: {m[2] === 'none' ? 'not specified' : `₦${Number(m[2]).toLocaleString('en-NG')}`}
+            {quote.status === 'pending_review' && <span> · Edit, then Super Admin approves and sends. The original quote is unchanged.</span>}
+          </div>
+        )
+      })()}
+
       {/* Items table */}
       {quote.items && quote.items.length > 0 ? (
         <div className="overflow-x-auto -mx-1">

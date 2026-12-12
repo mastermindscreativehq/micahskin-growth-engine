@@ -372,6 +372,96 @@ async function markQuoteSent(quoteId) {
   return quote
 }
 
+// ── Customer-requested revisions ──────────────────────────────────────────────
+//
+// A customer adjustment (Telegram "Adjust My Products") NEVER edits an existing quote.
+// It creates a NEW pending_review ProductQuote that the Super Admin reviews/edits/approves/sends
+// through the normal quote editor. The link to the original quote and the customer's preferred
+// budget live in `notes` (no schema change): "[customer-revision of:<quoteId> budget:<naira|none>] ...".
+
+const REVISION_MARKER = /^\[customer-revision of:([^\s\]]+) budget:(\d+|none)\]/
+const MAX_ITEM_QTY = 10
+
+function parseRevisionNotes(notes) {
+  const m = REVISION_MARKER.exec(String(notes || ''))
+  if (!m) return null
+  return { baseQuoteId: m[1], budget: m[2] === 'none' ? null : Number(m[2]) }
+}
+
+function isOpenRevisionFor(quote) {
+  return quote.status === 'pending_review'
+}
+
+/**
+ * Creates the pending-review revision from a customer's selection.
+ * Only the selection (which items, quantities) and budget come from the customer. Names, prices and
+ * categories are ALWAYS re-read server-side: from the original quote item (admin-approved snapshot)
+ * or from the active catalogue. Lead state, the original quote and its payments are not touched.
+ *
+ * @param {{leadId:string, baseQuoteId:string, selections:Array<{baseItemId?:string, productId?:string, quantity:number}>, budget?:number|null}} args
+ */
+async function createCustomerRevisionQuote({ leadId, baseQuoteId, selections, budget }) {
+  const base = await prisma.productQuote.findUnique({ where: { id: baseQuoteId }, include: { items: true } })
+  if (!base || base.leadId !== leadId) throw new QuoteEditError('Original quote not found', 404)
+  if (base.status !== 'sent') throw new QuoteEditError('Only a quote that has been sent can be adjusted', 409)
+  if (base.paymentStatus === 'paid' || base.paidAt) throw new QuoteEditError('This quote has already been paid for', 409)
+
+  // One open request at a time: any quote already awaiting admin review blocks a new revision.
+  const open = (await prisma.productQuote.findMany({ where: { leadId, status: 'pending_review' } })).filter(isOpenRevisionFor)
+  if (open.length > 0) throw new QuoteEditError('Changes for this customer are already awaiting admin review', 409)
+
+  if (!Array.isArray(selections) || selections.length === 0) throw new QuoteEditError('Select at least one product')
+  const budgetValue = budget != null && Number.isFinite(Number(budget)) && Number(budget) > 0 ? Math.round(Number(budget)) : null
+
+  const seenProducts = new Set()
+  const seenBase = new Set()
+  const items = []
+  for (const sel of selections) {
+    const qty = Number(sel.quantity)
+    if (!Number.isInteger(qty) || qty < 1 || qty > MAX_ITEM_QTY) throw new QuoteEditError(`Quantity must be between 1 and ${MAX_ITEM_QTY}`)
+    if (sel.baseItemId) {
+      const orig = base.items.find(i => i.id === sel.baseItemId)
+      if (!orig) throw new QuoteEditError('Item not found on the original quote', 404)
+      if (seenBase.has(orig.id)) throw new QuoteEditError('Duplicate item in selection')
+      seenBase.add(orig.id)
+      if (orig.productId) seenProducts.add(orig.productId)
+      const price = orig.editedPrice != null ? orig.editedPrice : orig.unitPrice
+      items.push({
+        productId: orig.productId, productName: orig.productName, routineStep: orig.routineStep,
+        quantity: qty, unitPrice: orig.unitPrice, editedPrice: orig.editedPrice, subtotal: price * qty, notes: orig.notes,
+      })
+    } else {
+      if (!sel.productId || seenProducts.has(sel.productId)) throw new QuoteEditError('Duplicate or missing product in selection')
+      seenProducts.add(sel.productId)
+      const product = await prisma.skincareProduct.findUnique({ where: { id: sel.productId } })
+      if (!product || product.isActive === false || (product.reviewStatus && product.reviewStatus !== 'approved') || !(product.price > 0)) {
+        throw new QuoteEditError('A selected product is no longer available', 404)
+      }
+      items.push({
+        productId: product.id, productName: product.productName, routineStep: product.category,
+        quantity: qty, unitPrice: product.price, editedPrice: null, subtotal: product.price * qty,
+        notes: product.description ? product.description.slice(0, 100) : null,
+      })
+    }
+  }
+
+  const totalAmount = items.reduce((s, i) => s + (i.editedPrice != null ? i.editedPrice : i.unitPrice) * i.quantity, 0)
+  const budgetNote = budgetValue ? `₦${budgetValue.toLocaleString('en-NG')}` : 'not specified'
+  const revision = await prisma.productQuote.create({
+    data: {
+      leadId,
+      status:      'pending_review',
+      totalAmount,
+      currency:    base.currency || 'NGN',
+      notes:       `[customer-revision of:${base.id} budget:${budgetValue || 'none'}] Customer requested changes via Telegram. Preferred budget: ${budgetNote}.`,
+      items:       { create: items },
+    },
+    include: { items: true },
+  })
+  console.log(`[ProductQuote] customer_revision_created awaiting_admin_review | quoteId=${revision.id} baseQuoteId=${base.id} leadId=${leadId} items=${items.length} total=₦${totalAmount}`)
+  return revision
+}
+
 async function getQuotesForLead(leadId) {
   return prisma.productQuote.findMany({
     where:   { leadId },
@@ -449,7 +539,9 @@ async function sendDiagnosisAndQuote(leadId, quoteId) {
 
   console.log(`[QuoteService] sending diagnosis+quote | leadId=${leadId} quoteId=${freshQuote.id} total=₦${freshQuote.totalAmount} hasPaymentLink=${!!paymentLink} checkoutUrl=${freshQuote.checkoutUrl || 'n/a'}`)
 
-  const sendResult = await sendTelegramToUser(lead.telegramChatId, message, LEAD_BOT_TOKEN)
+  const sendResult = await sendTelegramToUser(lead.telegramChatId, message, LEAD_BOT_TOKEN, {
+    reply_markup: { inline_keyboard: [[{ text: '🛍️ Adjust My Products', callback_data: `aj:o:${quote.id}` }]] },
+  })
   const now = new Date()
 
   if (sendResult?.skipped) {
@@ -540,4 +632,7 @@ module.exports = {
   getLatestActiveQuote,
   recomputeQuoteTotal,
   sendDiagnosisAndQuote,
+  createCustomerRevisionQuote,
+  parseRevisionNotes,
+  MAX_ITEM_QTY,
 }

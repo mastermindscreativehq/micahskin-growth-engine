@@ -9,6 +9,7 @@ const { handleInboundReply, classifyInboundIntent, buildConsultInterestReply, up
 const { handleAcademyMemberReply } = require('../services/academyExperienceService')
 const { generateQuoteForLead } = require('../services/productQuoteService')
 const { handleIncomingPhoto } = require('../services/skinImageService')
+const { handleAdjustCallback, handleAdjustText } = require('../services/productAdjustmentService')
 const { startDeepConsult, handleDeepConsultReply } = require('../services/deepConsultService')
 
 // Telegram stages where we are collecting delivery details before sending the product quote
@@ -53,7 +54,10 @@ async function handleLeadWebhook(req, res) {
 
   try {
     const update = req.body
-    if (update?.callback_query) return await handleDiagnosisCallback(update.callback_query)
+    if (update?.callback_query) {
+      if (String(update.callback_query.data || '').startsWith('aj:')) return await handleAdjustCallback(update.callback_query, answerCallback)
+      return await handleDiagnosisCallback(update.callback_query)
+    }
     const message = update?.message
 
     if (!message) return
@@ -162,6 +166,9 @@ async function handleLeadWebhook(req, res) {
         },
       }).catch(err => console.error('[LeadWebhook] message tracking failed:', err.message))
     }
+
+    // ── Adjust My Products: a typed budget answer (only while the budget prompt is open) ──
+    if (lead && await handleAdjustText(lead, text, chatId)) return
 
     // ── Delivery address collection (highest priority after /start) ──────────
     // Fires when lead has just paid and we're waiting for their shipping details.
