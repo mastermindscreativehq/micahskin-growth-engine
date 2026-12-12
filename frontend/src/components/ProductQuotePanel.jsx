@@ -548,8 +548,9 @@ export default function ProductQuotePanel({ lead, role }) {
     setTimeout(() => setToast(null), 4000)
   }
 
-  const loadData = useCallback(async () => {
-    setLoading(true)
+  // silent = refresh in place (keeps quote cards, open dropdowns and edit state mounted)
+  const loadData = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true)
     setError(null)
     try {
       const [matchRes, quotesRes] = await Promise.all([
@@ -561,7 +562,7 @@ export default function ProductQuotePanel({ lead, role }) {
     } catch (err) {
       setError(err?.message || 'Failed to load product data')
     } finally {
-      setLoading(false)
+      if (!silent) setLoading(false)
     }
   }, [lead.id])
 
@@ -630,7 +631,7 @@ export default function ProductQuotePanel({ lead, role }) {
           {error && (
             <div className="rounded bg-red-50 border border-red-100 px-3 py-2 text-xs text-red-600">
               {error}
-              <button onClick={loadData} className="ml-2 underline hover:no-underline">Retry</button>
+              <button onClick={() => loadData()} className="ml-2 underline hover:no-underline">Retry</button>
             </div>
           )}
 
@@ -643,7 +644,7 @@ export default function ProductQuotePanel({ lead, role }) {
                     Matched Products
                   </p>
                   <button
-                    onClick={loadData}
+                    onClick={() => loadData()}
                     className="text-[10px] text-gray-400 hover:text-gray-600 underline"
                   >
                     Refresh
@@ -685,7 +686,7 @@ export default function ProductQuotePanel({ lead, role }) {
                       quote={q}
                       lead={lead}
                       leadId={lead.id}
-                      onRefresh={loadData}
+                      onRefresh={() => loadData(true)}
                       canApprove={canApprove}
                     />
                   ))}
