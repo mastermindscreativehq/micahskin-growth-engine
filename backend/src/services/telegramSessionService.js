@@ -3,10 +3,38 @@
 const prisma = require('../lib/prisma')
 const { diagnoseLead } = require('./diagnosisEngineService')
 const concernSvc = require('./skinConcernService')
+const { QUESTIONS, questionReply } = require('./intakeQuestions')
 
-const GOAL_PROMPT =
-  'What skin concerns would you like help with? You can list more than one — the first is your main concern. ' +
-  'Not sure? Just say "not sure".'
+// First question (buttons + free text). Built per lead so callbacks carry the lead binding.
+const goalReply = (leadId) => questionReply('ASK_GOAL', leadId)
+
+async function leadIdForChat(userId) {
+  const l = await prisma.lead.findFirst({ where: { telegramChatId: userId }, orderBy: { createdAt: 'desc' }, select: { id: true } })
+  return l?.id || null
+}
+const ANSWER_FIELDS = ['goal', 'skinType', 'products', 'sensitivity', 'budget', 'routine']
+
+/**
+ * Restart intake without losing what the customer already told us: any answers collected so far in
+ * the draft session are written to the audit log (FlowEventLog) before the session is reset.
+ * Answers already saved on the lead stay until the new run completes (and are audited then).
+ */
+async function resetIntakeSession(userId) {
+  const existing = await prisma.telegramSession.findUnique({ where: { userId } }).catch(() => null)
+  const draft = existing?.data && typeof existing.data === 'object' ? existing.data : {}
+  const answers = Object.fromEntries(ANSWER_FIELDS.filter((f) => draft[f]).map((f) => [f, draft[f]]))
+  if (Object.keys(answers).length) {
+    const leadId = await leadIdForChat(userId)
+    if (leadId) {
+      await prisma.flowEventLog.create({ data: { leadId, eventType: 'intake_restarted', reason: 'customer restarted intake', metadata: { stage: existing.stage, answers } } }).catch(() => {})
+    }
+  }
+  await prisma.telegramSession.upsert({
+    where: { userId },
+    update: { stage: 'ASK_GOAL', data: {}, completed: false },
+    create: { userId, stage: 'ASK_GOAL', data: {}, completed: false },
+  })
+}
 
 const DIAGNOSIS_DELAY_MINUTES = parseInt(process.env.DIAGNOSIS_DELAY_MINUTES || '10', 10)
 
@@ -70,7 +98,7 @@ function deriveSkinConcern(goalText) {
  *   - /start resets session to ASK_GOAL
  *   - Existing linked Lead is updated on completion; new Lead created if none
  */
-async function handleTelegramMessage(userId, text) {
+async function handleTelegramMessage(userId, text, opts = {}) {
   const session = await getOrCreateSession(userId)
 
   console.log(`[Intake] userId=${userId} stage=${session.stage} completed=${session.completed} text="${text.slice(0, 60)}"`)
@@ -82,21 +110,25 @@ async function handleTelegramMessage(userId, text) {
 
   // Restart flow on /start
   if (text.toLowerCase() === '/start') {
-    await prisma.telegramSession.update({
-      where: { userId },
-      data: { stage: 'ASK_GOAL', data: {}, completed: false },
-    })
-    return GOAL_PROMPT
+    await resetIntakeSession(userId)
+    return goalReply(await leadIdForChat(userId))
   }
 
   switch (session.stage) {
-    case 'ASK_GOAL':
+    case 'ASK_GOAL': {
+      // Tapped concerns (in tap order, first = main) plus anything typed in the customer's own words.
+      const sel = Array.isArray(session.data?.goalSel) ? session.data.goalSel : []
+      const picked = sel.map((i) => QUESTIONS.ASK_GOAL.options[i]).filter(Boolean)
+      const typed = opts.goalDone ? '' : text
+      if (opts.goalDone && !picked.length) return questionReply('ASK_GOAL', await leadIdForChat(userId), [])
+      const goal = [...picked.map((o) => o.label), ...(typed ? [typed] : [])].join(', ')
       await updateSession(session, {
         stage: 'ASK_SKIN_TYPE',
-        data: { goal: text },
+        data: { goal, goalSlugs: picked.map((o) => o.slug), goalTyped: typed || null, goalSel: null },
       })
-      console.log(`[Intake] ASK_GOAL answered | userId=${userId} goal="${text.slice(0, 40)}"`)
-      return 'How would you describe your skin type? (oily, dry, combination, sensitive)'
+      console.log(`[Intake] ASK_GOAL answered | userId=${userId} goal="${goal.slice(0, 40)}"`)
+      return questionReply('ASK_SKIN_TYPE', await leadIdForChat(userId))
+    }
 
     case 'ASK_SKIN_TYPE':
       await updateSession(session, {
@@ -104,7 +136,7 @@ async function handleTelegramMessage(userId, text) {
         data: { skinType: text },
       })
       console.log(`[Intake] ASK_SKIN_TYPE answered | userId=${userId} skinType="${text.slice(0, 30)}"`)
-      return 'What products are you currently using?'
+      return questionReply('ASK_PRODUCTS', await leadIdForChat(userId))
 
     case 'ASK_PRODUCTS':
       await updateSession(session, {
@@ -112,7 +144,7 @@ async function handleTelegramMessage(userId, text) {
         data: { products: text },
       })
       console.log(`[Intake] ASK_PRODUCTS answered | userId=${userId}`)
-      return 'Does your skin react easily to products? (yes/no)'
+      return questionReply('ASK_SENSITIVITY', await leadIdForChat(userId))
 
     case 'ASK_SENSITIVITY':
       await updateSession(session, {
@@ -120,7 +152,7 @@ async function handleTelegramMessage(userId, text) {
         data: { sensitivity: text },
       })
       console.log(`[Intake] ASK_SENSITIVITY answered | userId=${userId}`)
-      return 'Are you looking for a budget, mid-range, or premium routine?'
+      return questionReply('ASK_BUDGET', await leadIdForChat(userId))
 
     case 'ASK_BUDGET':
       await updateSession(session, {
@@ -128,7 +160,7 @@ async function handleTelegramMessage(userId, text) {
         data: { budget: text },
       })
       console.log(`[Intake] ASK_BUDGET answered | userId=${userId}`)
-      return 'Do you want a simple, balanced, or complete routine?'
+      return questionReply('ASK_ROUTINE_LEVEL', await leadIdForChat(userId))
 
     case 'ASK_ROUTINE_LEVEL': {
       // Capture last answer before advancing to image upload stage
@@ -159,6 +191,11 @@ async function handleTelegramMessage(userId, text) {
       let leadId
 
       if (existingLead) {
+        // Audit: keep a record of earlier answers this run is about to replace.
+        const prev = { goal: existingLead.telegramRoutineGoal, skinType: existingLead.telegramSkinType, products: existingLead.telegramProductsUsed, sensitivity: existingLead.telegramSensitivity, budget: existingLead.telegramBudget, routine: existingLead.telegramRoutineLevel }
+        if (Object.values(prev).some(Boolean)) {
+          await prisma.flowEventLog.create({ data: { leadId: existingLead.id, eventType: 'intake_answers_replaced', reason: 'customer re-answered intake', metadata: { previous: prev } } }).catch(() => {})
+        }
         await prisma.lead.update({
           where: { id: existingLead.id },
           data: {
@@ -220,8 +257,12 @@ async function handleTelegramMessage(userId, text) {
       // Multi-concern intake, validated against the taxonomy. A failure never blocks intake.
       let noted = ''
       try {
-        const parsed = concernSvc.parseCustomerConcernText(collectedData.goal)
-        const rows = await concernSvc.replaceCustomerConcerns(leadId, { ...parsed, primarySlug: parsed.slugs[0] || null }) // first mentioned = main
+        // Tapped concerns are already canonical slugs; typed text is parsed as before. First = main.
+        const tapped = Array.isArray(collectedData.goalSlugs) ? collectedData.goalSlugs : []
+        const typedText = tapped.length ? collectedData.goalTyped : collectedData.goal
+        const parsed = typedText ? concernSvc.parseCustomerConcernText(typedText) : { slugs: [], otherText: null }
+        const slugs = [...new Set([...tapped, ...parsed.slugs])]
+        const rows = await concernSvc.replaceCustomerConcerns(leadId, { slugs, otherText: parsed.otherText, primarySlug: slugs[0] || null })
         const list = concernSvc.summarizeConcerns(rows).filter((c) => c.sources.includes('customer_reported'))
         if (list.length) {
           noted = 'Noted concerns: ' + list.map((c) => c.name + (c.isPrimary ? ' (main)' : '')).join(', ') +
@@ -302,4 +343,4 @@ async function handleTelegramMessage(userId, text) {
   }
 }
 
-module.exports = { getOrCreateSession, updateSession, handleTelegramMessage }
+module.exports = { getOrCreateSession, updateSession, handleTelegramMessage, resetIntakeSession, goalReply, leadIdForChat }
