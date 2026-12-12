@@ -20,10 +20,11 @@ const prisma = {
     findUnique: async ({ where }) => db.products.find(p => p.id === where.id) || null,
     findMany: async ({ where }) => db.products.filter(p => matchesWhere(p, where)),
     count: async ({ where }) => db.products.filter(p => matchesWhere(p, where)).length,
-    update: async () => ({}),
+    update: async ({ where, data }) => { const p = db.products.find(x => x.id === where.id); Object.assign(p, data); return p },
   },
   productQuote: {
     findUnique: async ({ where }) => withItems(db.quotes.find(q => q.id === where.id)),
+    findFirst: async () => null,
     update: async ({ where, data }) => { const q = db.quotes.find(x => x.id === where.id); Object.assign(q, data); return withItems(q) },
   },
   productQuoteItem: {
@@ -33,7 +34,9 @@ const prisma = {
     update: async ({ where, data }) => { const r = db.items.find(i => i.id === where.id); Object.assign(r, data); return { ...r } },
     delete: async ({ where }) => { db.items = db.items.filter(i => i.id !== where.id) },
   },
-  lead: { update: async ({ data }) => data },
+  lead: { update: async ({ data }) => data, findUnique: async () => ({ id: 'l1', fullName: 'Test Lead', telegramChatId: '1', email: null }) },
+  messageLog: { create: async () => ({}) },
+  flowEventLog: { create: async () => ({}) },
 }
 
 const stub = (rel, exports) => {
@@ -175,6 +178,70 @@ test('sending a pending-review quote is still blocked until admin approval', asy
 test('routes require admin auth', async () => {
   assert.equal((await call('POST', '/quotes/qt1/items', { productId: 'p2' }, false)).status, 401)
   assert.equal((await call('DELETE', '/quotes/qt1/items/i1', null, false)).status, 401)
+})
+
+test('regression: review "send" cannot mark a quote sent without approval', async () => {
+  const r = await call('POST', '/quotes/qt1/review', { action: 'send' })
+  assert.equal(r.status, 403)
+  assert.equal(db.quotes[0].status, 'pending_review')
+  assert.equal(db.quotes[0].sentAt, undefined)
+  // approved status without a recorded review is also not enough
+  db.quotes[0].status = 'approved'
+  assert.equal((await call('POST', '/quotes/qt1/review', { action: 'send' })).status, 403)
+  assert.notEqual(db.quotes[0].status, 'sent')
+})
+
+test('regression: review "send" works only after genuine approval', async () => {
+  assert.equal((await call('POST', '/quotes/qt1/review', { action: 'approve' })).status, 200)
+  const r = await call('POST', '/quotes/qt1/review', { action: 'send' })
+  assert.equal(r.status, 200)
+  assert.equal(db.quotes[0].status, 'sent')
+})
+
+test('regression: a sent quote cannot be re-approved back to approved', async () => {
+  db.quotes[0].status = 'sent'
+  assert.equal((await call('POST', '/quotes/qt1/review', { action: 'approve' })).status, 409)
+  assert.equal(db.quotes[0].status, 'sent')
+})
+
+test('regression: editing a quote price never changes the catalogue price', async () => {
+  const r = await call('PATCH', '/quotes/qt1/items/i1', { editedPrice: 4200 })
+  assert.equal(r.status, 200)
+  assert.equal(db.items[0].editedPrice, 4200)
+  assert.equal(db.items[0].subtotal, 4200)
+  assert.equal(total(), 4200)
+  assert.equal(db.products.find(p => p.id === 'p1').price, 5000)
+})
+
+test('regression: price/quantity edits are blocked once approved or sent', async () => {
+  db.quotes[0].status = 'approved'
+  assert.equal((await call('PATCH', '/quotes/qt1/items/i1', { editedPrice: 1 })).status, 409)
+  assert.equal(db.items[0].editedPrice, null)
+})
+
+test('regression: invalid prices rejected and items of other quotes not editable', async () => {
+  assert.equal((await call('PATCH', '/quotes/qt1/items/i1', { editedPrice: -5 })).status, 400)
+  db.quotes.push({ id: 'qt2', leadId: 'l2', status: 'pending_review', totalAmount: 0 })
+  assert.equal((await call('PATCH', '/quotes/qt2/items/i1', { quantity: 9 })).status, 404)
+  assert.equal(db.items[0].quantity, 1)
+})
+
+test('end to end: add, remove, qty, price edit, approve, send keep totals consistent', async () => {
+  await call('POST', '/quotes/qt1/items', { productId: 'p2', quantity: 2 })      // 5000 + 6000
+  assert.equal(total(), 11000)
+  const added = db.items.find(i => i.productId === 'p2')
+  await call('PATCH', `/quotes/qt1/items/${added.id}`, { quantity: 1, editedPrice: 2500 }) // 5000 + 2500
+  assert.equal(total(), 7500)
+  await call('PATCH', '/quotes/qt1/items/i1', { quantity: 2 })                   // 10000 + 2500
+  assert.equal(total(), 12500)
+  await call('DELETE', `/quotes/qt1/items/${added.id}`)
+  assert.equal(total(), 10000)
+  assert.equal((await call('POST', '/quotes/qt1/review', { action: 'approve' })).status, 200)
+  assert.equal(total(), 10000)
+  assert.equal((await call('POST', '/quotes/qt1/items', { productId: 'p2' })).status, 409)
+  assert.equal((await call('POST', '/quotes/qt1/review', { action: 'send' })).status, 200)
+  assert.equal(db.products.find(p => p.id === 'p1').price, 5000)
+  assert.equal(db.products.find(p => p.id === 'p2').price, 3000)
 })
 
 test('service: totals use editedPrice when present', async () => {

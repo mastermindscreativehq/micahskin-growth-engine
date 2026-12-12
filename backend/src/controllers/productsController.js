@@ -242,7 +242,7 @@ async function patchQuoteItem(req, res) {
     })
     res.json({ success: true, data: { item, quote } })
   } catch (err) {
-    res.status(400).json({ success: false, message: err.message })
+    res.status(err.status || 400).json({ success: false, message: err.message })
   }
 }
 
@@ -280,7 +280,7 @@ async function reviewQuote(req, res) {
     }
     res.json({ success: true, data: quote })
   } catch (err) {
-    res.status(400).json({ success: false, message: err.message })
+    res.status(err.status || 400).json({ success: false, message: err.message })
   }
 }
 

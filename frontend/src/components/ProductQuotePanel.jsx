@@ -126,7 +126,6 @@ function QuoteItemRow({ quoteId, item, onSaved, readOnly, canRemove }) {
   const [qty,            setQty]            = useState(item.quantity)
   const [saving,         setSaving]         = useState(false)
   const [localErr,       setLocalErr]       = useState(null)
-  const [catalogUpdated, setCatalogUpdated] = useState(false)
   const [removing,       setRemoving]       = useState(false)
 
   const effectivePrice = item.editedPrice != null ? item.editedPrice : item.unitPrice
@@ -136,7 +135,6 @@ function QuoteItemRow({ quoteId, item, onSaved, readOnly, canRemove }) {
     setPrice(String(item.editedPrice != null ? item.editedPrice : item.unitPrice))
     setQty(item.quantity)
     setEditing(true)
-    setCatalogUpdated(false)
   }
 
   async function handleRemove() {
@@ -159,12 +157,8 @@ function QuoteItemRow({ quoteId, item, onSaved, readOnly, canRemove }) {
     if (isNaN(q) || q < 1) { setLocalErr('Invalid qty');   return }
     setSaving(true)
     try {
-      const res = await updateQuoteItem(quoteId, item.id, { editedPrice: p, quantity: q })
+      await updateQuoteItem(quoteId, item.id, { editedPrice: p, quantity: q })
       setEditing(false)
-      if (item.productId) {
-        setCatalogUpdated(true)
-        setTimeout(() => setCatalogUpdated(false), 5000)
-      }
       onSaved()
     } catch (err) {
       setLocalErr(err?.message || 'Save failed')
@@ -253,9 +247,6 @@ function QuoteItemRow({ quoteId, item, onSaved, readOnly, canRemove }) {
                 </button>
               )}
               {localErr && <span className="text-[10px] text-red-500">{localErr}</span>}
-              {catalogUpdated && (
-                <span className="text-[10px] text-teal-600 font-medium whitespace-nowrap">Catalog price updated</span>
-              )}
             </div>
           )
         )}
@@ -468,7 +459,7 @@ function QuoteCard({ quote, onRefresh, leadId, lead }) {
                   quoteId={quote.id}
                   item={item}
                   onSaved={onRefresh}
-                  readOnly={readOnly}
+                  readOnly={readOnly || quote.status !== 'pending_review'}
                   canRemove={quote.status === 'pending_review'}
                 />
               ))}
