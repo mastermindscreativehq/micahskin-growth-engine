@@ -34,6 +34,7 @@ const PERMISSIONS = {
   'skin:analytics': ['super_admin', 'skincare_admin'],
   'skin:reconcile': ['super_admin'], // historical census reconciliation writes many rows
   'images:view': ALL,
+  'quote:approve': ['super_admin'], // approve a product quote, mark it sent, or send it to the customer
 }
 
 class AdminAuthError extends Error {

@@ -486,6 +486,20 @@ export async function updateQuoteItem(quoteId, itemId, fields) {
   })
 }
 
+export async function addQuoteItem(quoteId, productId, quantity = 1) {
+  return protectedFetch(`${BASE_URL}/api/products/quotes/${quoteId}/items`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ productId, quantity }),
+  })
+}
+
+export async function removeQuoteItem(quoteId, itemId) {
+  return protectedFetch(`${BASE_URL}/api/products/quotes/${quoteId}/items/${itemId}`, {
+    method: 'DELETE',
+  })
+}
+
 export async function reviewQuote(quoteId, action) {
   return protectedFetch(`${BASE_URL}/api/products/quotes/${quoteId}/review`, {
     method: 'POST',

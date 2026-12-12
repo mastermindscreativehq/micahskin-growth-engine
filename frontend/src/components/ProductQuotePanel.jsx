@@ -4,6 +4,9 @@ import {
   generateProductQuote,
   fetchQuotesForLead,
   updateQuoteItem,
+  addQuoteItem,
+  removeQuoteItem,
+  fetchProducts,
   reviewQuote,
   sendDiagnosisAndQuote,
 } from '../api/index.js'
@@ -117,13 +120,13 @@ function ProductRow({ p }) {
 
 // ── Editable quote item row ───────────────────────────────────────────────────
 
-function QuoteItemRow({ quoteId, item, onSaved, readOnly }) {
+function QuoteItemRow({ quoteId, item, onSaved, readOnly, canRemove }) {
   const [editing,        setEditing]        = useState(false)
   const [price,          setPrice]          = useState('')
   const [qty,            setQty]            = useState(item.quantity)
   const [saving,         setSaving]         = useState(false)
   const [localErr,       setLocalErr]       = useState(null)
-  const [catalogUpdated, setCatalogUpdated] = useState(false)
+  const [removing,       setRemoving]       = useState(false)
 
   const effectivePrice = item.editedPrice != null ? item.editedPrice : item.unitPrice
   const subtotal = effectivePrice * item.quantity
@@ -132,7 +135,18 @@ function QuoteItemRow({ quoteId, item, onSaved, readOnly }) {
     setPrice(String(item.editedPrice != null ? item.editedPrice : item.unitPrice))
     setQty(item.quantity)
     setEditing(true)
-    setCatalogUpdated(false)
+  }
+
+  async function handleRemove() {
+    setLocalErr(null)
+    setRemoving(true)
+    try {
+      await removeQuoteItem(quoteId, item.id)
+      onSaved()
+    } catch (err) {
+      setLocalErr(err?.message || 'Remove failed')
+      setRemoving(false)
+    }
   }
 
   async function handleSave() {
@@ -143,12 +157,8 @@ function QuoteItemRow({ quoteId, item, onSaved, readOnly }) {
     if (isNaN(q) || q < 1) { setLocalErr('Invalid qty');   return }
     setSaving(true)
     try {
-      const res = await updateQuoteItem(quoteId, item.id, { editedPrice: p, quantity: q })
+      await updateQuoteItem(quoteId, item.id, { editedPrice: p, quantity: q })
       setEditing(false)
-      if (item.productId) {
-        setCatalogUpdated(true)
-        setTimeout(() => setCatalogUpdated(false), 5000)
-      }
       onSaved()
     } catch (err) {
       setLocalErr(err?.message || 'Save failed')
@@ -227,9 +237,16 @@ function QuoteItemRow({ quoteId, item, onSaved, readOnly }) {
               >
                 Edit
               </button>
-              {catalogUpdated && (
-                <span className="text-[10px] text-teal-600 font-medium whitespace-nowrap">Catalog price updated</span>
+              {canRemove && (
+                <button
+                  disabled={removing}
+                  onClick={handleRemove}
+                  className="rounded border border-red-200 px-2 py-0.5 text-[10px] text-red-600 hover:bg-red-50 disabled:opacity-50"
+                >
+                  {removing ? '…' : 'Remove'}
+                </button>
               )}
+              {localErr && <span className="text-[10px] text-red-500">{localErr}</span>}
             </div>
           )
         )}
@@ -238,9 +255,100 @@ function QuoteItemRow({ quoteId, item, onSaved, readOnly }) {
   )
 }
 
+// ── Add product (inline searchable dropdown over the existing catalogue) ──────
+
+function AddProductControl({ quote, onAdded }) {
+  const [open,    setOpen]    = useState(false)
+  const [term,    setTerm]    = useState('')
+  const [results, setResults] = useState([])
+  const [loading, setLoading] = useState(false)
+  const [adding,  setAdding]  = useState(null)
+  const [err,     setErr]     = useState(null)
+
+  const inQuote = new Set((quote.items || []).map(i => i.productId).filter(Boolean))
+
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    setLoading(true)
+    const t = setTimeout(async () => {
+      try {
+        const res = await fetchProducts({ search: term.trim() || undefined, reviewStatus: 'approved', limit: 20 })
+        if (!cancelled) setResults(res?.data || [])
+      } catch (e) {
+        if (!cancelled) setErr(e?.message || 'Search failed')
+      } finally {
+        if (!cancelled) setLoading(false)
+      }
+    }, 250)
+    return () => { cancelled = true; clearTimeout(t) }
+  }, [open, term])
+
+  async function handleSelect(p) {
+    setErr(null)
+    setAdding(p.id)
+    try {
+      await addQuoteItem(quote.id, p.id, 1)
+      onAdded()
+      setTerm('')
+    } catch (e) {
+      setErr(e?.message || 'Could not add product')
+    } finally {
+      setAdding(null)
+    }
+  }
+
+  if (!open) {
+    return (
+      <button
+        onClick={() => setOpen(true)}
+        className="rounded border border-teal-200 bg-teal-50 px-2.5 py-1 text-xs font-medium text-teal-700 hover:bg-teal-100"
+      >
+        + Add Product
+      </button>
+    )
+  }
+
+  return (
+    <div className="rounded border border-teal-200 bg-white p-2 space-y-1.5">
+      <div className="flex items-center gap-2">
+        <input
+          autoFocus
+          value={term}
+          onChange={e => setTerm(e.target.value)}
+          placeholder="Search catalogue by product name…"
+          className="flex-1 rounded border border-gray-200 px-2 py-1 text-xs outline-none focus:border-teal-400"
+        />
+        <button onClick={() => { setOpen(false); setTerm(''); setErr(null) }} className="text-xs text-gray-400 hover:text-gray-600">Close</button>
+      </div>
+      {err && <p className="text-[10px] text-red-500">{err}</p>}
+      <div className="max-h-48 overflow-y-auto divide-y divide-gray-50">
+        {loading && <p className="text-[10px] text-gray-400 py-1">Searching…</p>}
+        {!loading && results.length === 0 && <p className="text-[10px] text-gray-400 py-1">No products found.</p>}
+        {results.map(p => {
+          const dup = inQuote.has(p.id)
+          return (
+            <button
+              key={p.id}
+              disabled={dup || adding === p.id}
+              onClick={() => handleSelect(p)}
+              className="flex w-full items-center gap-2 py-1 text-left text-xs hover:bg-teal-50/50 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <span className="flex-1 min-w-0 truncate font-medium text-gray-800">{p.productName}</span>
+              <span className="text-gray-400 shrink-0">{p.brand}</span>
+              <span className="text-gray-600 shrink-0">{p.price > 0 ? fmt(p.price) : 'no price'}</span>
+              {dup && <span className="text-[10px] text-gray-400 shrink-0">in quote</span>}
+            </button>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
 // ── Quote card ────────────────────────────────────────────────────────────────
 
-function QuoteCard({ quote, onRefresh, leadId, lead }) {
+function QuoteCard({ quote, onRefresh, leadId, lead, canApprove }) {
   const [actioning, setActioning]   = useState(null)
   const [toast,     setToast]       = useState(null)
   const [sending,   setSending]     = useState(false)
@@ -351,14 +459,20 @@ function QuoteCard({ quote, onRefresh, leadId, lead }) {
                   quoteId={quote.id}
                   item={item}
                   onSaved={onRefresh}
-                  readOnly={readOnly}
+                  readOnly={readOnly || quote.status !== 'pending_review'}
+                  canRemove={quote.status === 'pending_review'}
                 />
               ))}
             </tbody>
           </table>
         </div>
       ) : (
-        <p className="text-xs text-gray-400 italic">No items in this quote.</p>
+        <p className="text-xs text-amber-600 italic">No items in this quote — add a product before approving.</p>
+      )}
+
+      {/* Add product — only while pending review (edits after approval would bypass review) */}
+      {quote.status === 'pending_review' && !readOnly && (
+        <AddProductControl quote={quote} onAdded={onRefresh} />
       )}
 
       {/* Total + action row */}
@@ -372,10 +486,14 @@ function QuoteCard({ quote, onRefresh, leadId, lead }) {
 
         {!readOnly && (
           <div className="flex flex-wrap items-center gap-2">
-            {quote.status === 'pending_review' && (
+            {quote.status === 'pending_review' && !canApprove && (
+              <span className="text-[10px] text-amber-600 font-medium">Awaiting Super Admin approval</span>
+            )}
+            {quote.status === 'pending_review' && canApprove && (
               <>
                 <button
-                  disabled={!!actioning}
+                  disabled={!!actioning || !quote.items?.length || !(computedTotal > 0)}
+                  title={!quote.items?.length ? 'Add at least one product' : !(computedTotal > 0) ? 'Total must be above ₦0' : undefined}
                   onClick={() => handleReview('approve')}
                   className="rounded border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-50"
                 >
@@ -386,7 +504,7 @@ function QuoteCard({ quote, onRefresh, leadId, lead }) {
             )}
 
             {/* Send Diagnosis + Quote — only unlocked after admin approves */}
-            {quote.status === 'approved' && (
+            {quote.status === 'approved' && canApprove && (
               <button
                 disabled={sending}
                 onClick={handleSendDiagnosisAndQuote}
@@ -415,7 +533,8 @@ function QuoteCard({ quote, onRefresh, leadId, lead }) {
  * Renders inside the expanded lead row in the Leads CRM tab.
  * Collapsible. Shows matched products, quote builder, and send button.
  */
-export default function ProductQuotePanel({ lead }) {
+export default function ProductQuotePanel({ lead, role }) {
+  const canApprove = role === 'super_admin'
   const [open,    setOpen]    = useState(false)
   const [match,   setMatch]   = useState(null)
   const [quotes,  setQuotes]  = useState([])
@@ -429,8 +548,9 @@ export default function ProductQuotePanel({ lead }) {
     setTimeout(() => setToast(null), 4000)
   }
 
-  const loadData = useCallback(async () => {
-    setLoading(true)
+  // silent = refresh in place (keeps quote cards, open dropdowns and edit state mounted)
+  const loadData = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true)
     setError(null)
     try {
       const [matchRes, quotesRes] = await Promise.all([
@@ -442,7 +562,7 @@ export default function ProductQuotePanel({ lead }) {
     } catch (err) {
       setError(err?.message || 'Failed to load product data')
     } finally {
-      setLoading(false)
+      if (!silent) setLoading(false)
     }
   }, [lead.id])
 
@@ -511,7 +631,7 @@ export default function ProductQuotePanel({ lead }) {
           {error && (
             <div className="rounded bg-red-50 border border-red-100 px-3 py-2 text-xs text-red-600">
               {error}
-              <button onClick={loadData} className="ml-2 underline hover:no-underline">Retry</button>
+              <button onClick={() => loadData()} className="ml-2 underline hover:no-underline">Retry</button>
             </div>
           )}
 
@@ -524,7 +644,7 @@ export default function ProductQuotePanel({ lead }) {
                     Matched Products
                   </p>
                   <button
-                    onClick={loadData}
+                    onClick={() => loadData()}
                     className="text-[10px] text-gray-400 hover:text-gray-600 underline"
                   >
                     Refresh
@@ -566,7 +686,8 @@ export default function ProductQuotePanel({ lead }) {
                       quote={q}
                       lead={lead}
                       leadId={lead.id}
-                      onRefresh={loadData}
+                      onRefresh={() => loadData(true)}
+                      canApprove={canApprove}
                     />
                   ))}
                 </div>

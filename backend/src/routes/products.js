@@ -17,11 +17,17 @@ const {
   getQuotes,
   getLeadQuote,
   patchQuoteItem,
+  postQuoteItem,
+  deleteQuoteItem,
   reviewQuote,
   sendQuote,
 } = require('../controllers/productsController')
 
 router.use(requireAuth)
+
+// Approving/sending a quote to a customer is Super Admin only; all other product and quote
+// editing keeps the existing admin access.
+const superAdminQuoteApproval = requireAuth.permission('quote:approve')
 
 // ── Ingestion — specific paths before /:id ────────────────────────────────────
 router.post('/ingest/manual',  ingestManual)
@@ -32,13 +38,15 @@ router.get('/match/:leadId', matchForLead)
 
 // ── Lead-scoped quote routes ──────────────────────────────────────────────────
 router.get('/leads/:leadId/quote',       getLeadQuote)
-router.post('/leads/:leadId/send-quote', sendQuote)
+router.post('/leads/:leadId/send-quote', superAdminQuoteApproval, sendQuote)
 
 // ── Quote routes ──────────────────────────────────────────────────────────────
 router.post('/quotes',                         generateQuote)
 router.get('/quotes/lead/:leadId',             getQuotes)
 router.patch('/quotes/:quoteId/items/:itemId', patchQuoteItem)
-router.post('/quotes/:quoteId/review',         reviewQuote)
+router.post('/quotes/:quoteId/items',            postQuoteItem)
+router.delete('/quotes/:quoteId/items/:itemId', deleteQuoteItem)
+router.post('/quotes/:quoteId/review',         superAdminQuoteApproval, reviewQuote)
 
 // ── Catalog — parameterized last ─────────────────────────────────────────────
 router.get('/',       listProducts)
