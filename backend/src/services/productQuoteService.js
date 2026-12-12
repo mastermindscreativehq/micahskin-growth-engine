@@ -324,6 +324,16 @@ function assertQuoteValid(quote) {
   if (!(total > 0)) throw new QuoteEditError('Quote total must be greater than ₦0 — set a price for each product')
 }
 
+// update() guarded by the expected current status (Prisma raises P2025 when the row no longer matches).
+async function updateIfStatus(quoteId, expectedStatus, data) {
+  try {
+    return await prisma.productQuote.update({ where: { id: quoteId, status: expectedStatus }, data, include: { items: true } })
+  } catch (err) {
+    if (err && (err.code === 'P2025' || /not found/i.test(err.message))) throw new QuoteEditError('Quote status changed while processing — refresh and try again', 409)
+    throw err
+  }
+}
+
 async function approveQuote(quoteId, reviewedBy) {
   const existing = await prisma.productQuote.findUnique({ where: { id: quoteId }, include: { items: true } })
   if (!existing) throw new QuoteEditError('Quote not found', 404)
@@ -331,14 +341,11 @@ async function approveQuote(quoteId, reviewedBy) {
     throw new QuoteEditError(`Quote is ${existing.status} — only quotes pending review can be approved`, 409)
   }
   assertQuoteValid(existing)
-  const quote = await prisma.productQuote.update({
-    where: { id: quoteId },
-    data: {
-      status:     'approved',
-      reviewedBy: reviewedBy || 'admin',
-      reviewedAt: new Date(),
-    },
-    include: { items: true },
+  // Conditional on the status read above, so a concurrent restore/cancel cannot be overwritten.
+  const quote = await updateIfStatus(quoteId, 'pending_review', {
+    status:     'approved',
+    reviewedBy: reviewedBy || 'admin',
+    reviewedAt: new Date(),
   })
 
   await prisma.lead.update({
@@ -358,11 +365,7 @@ async function markQuoteSent(quoteId) {
     throw new QuoteEditError('Quote must be approved by admin before it can be marked as sent', 403)
   }
   assertQuoteValid(existing)
-  const quote = await prisma.productQuote.update({
-    where: { id: quoteId },
-    data:  { status: 'sent', sentAt: new Date() },
-    include: { items: true },
-  })
+  const quote = await updateIfStatus(quoteId, 'approved', { status: 'sent', sentAt: new Date() })
 
   await prisma.lead.update({
     where: { id: quote.leadId },
@@ -481,6 +484,58 @@ async function createCustomerRevisionQuote({ leadId, baseQuoteId, selections, bu
   return revision
 }
 
+/**
+ * Super Admin: cancel a customer-requested revision that has not been sent or paid, and put the
+ * original (superseded) quote back to 'sent' so its existing payment link is payable again.
+ * Products, amounts, link/reference and payment history of the original are not modified — only status.
+ * Two atomic status claims make repeated/concurrent requests safe: only one caller can move the
+ * revision to 'cancelled', and the original only returns from 'superseded' while it is still unpaid.
+ */
+async function restoreOriginalQuote(revisionId, actor = 'admin') {
+  const rev = await prisma.productQuote.findUnique({ where: { id: revisionId } })
+  if (!rev) throw new QuoteEditError('Quote not found', 404)
+  const info = parseRevisionNotes(rev.notes)
+  if (!info) throw new QuoteEditError('This quote is not a customer-requested revision', 409)
+  if (rev.status === 'cancelled') throw new QuoteEditError('This revision has already been cancelled — the original was restored', 409)
+  if (rev.status === 'sent' || rev.sentAt) throw new QuoteEditError('This revision has already been sent to the customer and cannot be cancelled here', 409)
+  if (rev.status === 'paid' || rev.paymentStatus === 'paid' || rev.paidAt) throw new QuoteEditError('This revision has already been paid', 409)
+  if (rev.status !== 'pending_review' && rev.status !== 'approved') throw new QuoteEditError(`Revision is ${rev.status} and cannot be cancelled`, 409)
+
+  const base = await prisma.productQuote.findUnique({ where: { id: info.baseQuoteId } })
+  if (!base || base.leadId !== rev.leadId) throw new QuoteEditError('Original quote not found', 404)
+  if (base.status === 'sent') throw new QuoteEditError('The original quote is already active', 409)
+  if (base.status !== 'superseded') throw new QuoteEditError(`Original quote is ${base.status} and cannot be restored`, 409)
+  if (base.paymentStatus === 'paid' || base.paidAt) throw new QuoteEditError('The original quote has already been paid', 409)
+  const held = await prisma.paymentTransaction.findFirst({ where: { quoteId: base.id, status: 'held_superseded' } })
+  if (held) throw new QuoteEditError('A payment was received on the original quote while it was superseded — reconcile that payment before restoring', 409)
+
+  const prior = rev.status
+  const cancel = await prisma.productQuote.updateMany({
+    where: { id: rev.id, status: prior, sentAt: null, paidAt: null },
+    data:  { status: 'cancelled' },
+  })
+  if (cancel.count !== 1) throw new QuoteEditError('This revision was changed or already handled — refresh and try again', 409)
+
+  const restore = await prisma.productQuote.updateMany({
+    where: { id: base.id, status: 'superseded', paymentStatus: { not: 'paid' }, paidAt: null },
+    data:  { status: 'sent' },
+  })
+  if (restore.count !== 1) {
+    await prisma.productQuote.updateMany({ where: { id: rev.id, status: 'cancelled' }, data: { status: prior } }).catch(() => {})
+    throw new QuoteEditError('The original quote could not be restored (it changed or was paid) — nothing was changed', 409)
+  }
+
+  await prisma.flowEventLog.create({
+    data: {
+      leadId: rev.leadId, eventType: 'quote_original_restored', fromFlow: null, toFlow: null,
+      reason: `Super Admin cancelled customer revision and restored the original quote (${actor})`,
+      metadata: { originalQuoteId: base.id, cancelledRevisionId: rev.id, revisionStatusBefore: prior, actor },
+    },
+  }).catch(() => {})
+  console.log(`[ProductQuote] original_restored | originalQuoteId=${base.id} cancelledRevisionId=${rev.id} by=${actor}`)
+  return { originalQuoteId: base.id, cancelledRevisionId: rev.id }
+}
+
 async function getQuotesForLead(leadId) {
   return prisma.productQuote.findMany({
     where:   { leadId },
@@ -577,10 +632,7 @@ async function sendDiagnosisAndQuote(leadId, quoteId) {
   }
 
   // Mark quote sent
-  await prisma.productQuote.update({
-    where: { id: quote.id },
-    data:  { status: 'sent', sentAt: now },
-  })
+  await updateIfStatus(quote.id, quote.status, { status: 'sent', sentAt: now })
 
   // Update lead
   await prisma.lead.update({
@@ -655,6 +707,7 @@ module.exports = {
   recomputeQuoteTotal,
   sendDiagnosisAndQuote,
   createCustomerRevisionQuote,
+  restoreOriginalQuote,
   parseRevisionNotes,
   MAX_ITEM_QTY,
 }

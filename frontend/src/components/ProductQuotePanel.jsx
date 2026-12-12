@@ -8,6 +8,7 @@ import {
   removeQuoteItem,
   fetchProducts,
   reviewQuote,
+  restoreOriginalQuote,
   sendDiagnosisAndQuote,
 } from '../api/index.js'
 
@@ -372,6 +373,23 @@ function QuoteCard({ quote, onRefresh, leadId, lead, canApprove }) {
     }
   }
 
+  async function handleRestoreOriginal() {
+    if (!window.confirm(
+      'Cancel this customer-requested revision and restore the ORIGINAL quote?\n\n' +
+      'The original quote (and its existing payment link) becomes payable again. The customer is not messaged automatically.'
+    )) return
+    setActioning('restore')
+    try {
+      await restoreOriginalQuote(quote.id)
+      showToast('Revision cancelled — original quote restored')
+      onRefresh()
+    } catch (err) {
+      showToast(err?.message || 'Restore failed', false)
+    } finally {
+      setActioning(null)
+    }
+  }
+
   async function handleSendDiagnosisAndQuote() {
     if (!window.confirm(
       `Send the full Diagnosis + Quote to ${lead?.fullName || 'this lead'} via Telegram?\n\n` +
@@ -515,6 +533,17 @@ function QuoteCard({ quote, onRefresh, leadId, lead, canApprove }) {
                 </button>
                 <span className="text-[10px] text-amber-600 font-medium">Approve before sending</span>
               </>
+            )}
+
+            {/* Super Admin: undo a customer revision that has not been sent */}
+            {canApprove && /^\[customer-revision of:/.test(quote.notes || '') && (quote.status === 'pending_review' || quote.status === 'approved') && (
+              <button
+                disabled={!!actioning}
+                onClick={handleRestoreOriginal}
+                className="rounded border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+              >
+                {actioning === 'restore' ? '…' : 'Restore Original Quote'}
+              </button>
             )}
 
             {/* Send Diagnosis + Quote — only unlocked after admin approves */}

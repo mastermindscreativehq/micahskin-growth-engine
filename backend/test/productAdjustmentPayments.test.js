@@ -16,7 +16,7 @@ for (const f of ['services/productMatchService.js', 'services/productIngestionSe
 
 let seq = 0
 const nid = (p) => `${p}${++seq}`
-const match = (row, where = {}) => Object.entries(where).every(([k, v]) => (v && typeof v === 'object' && 'not' in v) ? row[k] !== v.not : row[k] === v)
+const match = (row, where = {}) => Object.entries(where).every(([k, v]) => (v && typeof v === 'object' && 'not' in v) ? row[k] !== v.not : (row[k] === v || (v === null && row[k] === undefined)))
 const mini = () => {
   const rows = []
   return {
@@ -25,15 +25,15 @@ const mini = () => {
     findFirst: async ({ where } = {}) => { const r = rows.find(x => match(x, where)); return r ? { ...r } : null },
     findUnique: async ({ where }) => { const r = rows.find(x => match(x, where)); return r ? { ...r } : null },
     create: async ({ data }) => { const r = { id: nid('r'), createdAt: new Date(), ...data }; rows.push(r); return { ...r } },
-    update: async ({ where, data }) => { const r = rows.find(x => match(x, where)); Object.assign(r, data); return { ...r } },
+    update: async ({ where, data }) => { const r = rows.find(x => match(x, where)); if (!r) throw Object.assign(new Error('Record to update not found'), { code: 'P2025' }); Object.assign(r, data); return { ...r } },
     updateMany: async ({ where, data }) => { const h = rows.filter(x => match(x, where)); h.forEach(r => Object.assign(r, data)); return { count: h.length } },
   }
 }
-P.skincareProduct = mini(); P.productQuoteItem = mini(); P.paymentTransaction = mini(); P.fulfillmentOrder = mini(); P.productQuote = mini()
+P.skincareProduct = mini(); P.adminAuditEvent = mini(); P.productQuoteItem = mini(); P.paymentTransaction = mini(); P.fulfillmentOrder = mini(); P.productQuote = mini()
 const Q = P.productQuote
 const withItems = (q) => q && { ...q, items: P.productQuoteItem.rows.filter(i => i.quoteId === q.id).map(i => ({ ...i })) }
 Q.findUnique = async ({ where }) => withItems(Q.rows.find(x => match(x, where)))
-Q.update = async ({ where, data }) => { const q = Q.rows.find(x => match(x, where)); Object.assign(q, data); return withItems(q) }
+Q.update = async ({ where, data }) => { const q = Q.rows.find(x => match(x, where)); if (!q) throw Object.assign(new Error('Record to update not found'), { code: 'P2025' }); Object.assign(q, data); return withItems(q) }
 Q.create = async ({ data }) => {
   const { items, ...rest } = data
   const q = { id: nid('q'), createdAt: new Date(), paymentStatus: 'pending', paidAt: null, reviewedAt: null, checkoutUrl: null, paymentReference: null, ...rest }
@@ -69,7 +69,7 @@ const charge = (quoteId, reference, amount = 11000) => ({ data: { reference, amo
 let leadRow
 
 beforeEach(() => {
-  for (const t of [P.lead, P.skincareProduct, P.productQuoteItem, P.paymentTransaction, P.fulfillmentOrder, Q, P.flowEventLog, P.messageLog]) t.rows.length = 0
+  for (const t of [P.adminAuditEvent, P.lead, P.skincareProduct, P.productQuoteItem, P.paymentTransaction, P.fulfillmentOrder, Q, P.flowEventLog, P.messageLog]) t.rows.length = 0
   env.sent.telegram.length = 0; env.sent.admin.length = 0; verifyCalls = 0
   leadRow = { id: 'L1', fullName: 'Ada B', telegramChatId: 'c1', email: 'a@example.test', quoteStatus: 'sent', paymentStatus: 'pending', currentFlow: 'product_quote_sent', deliveryAddress: '1 Test St', deliveryCity: 'Lagos' }
   P.lead.rows.push(leadRow)
@@ -175,4 +175,89 @@ test('Super Admin reviews, edits, approves and sends the revision; other roles c
   assert.equal(Q.rows.find(q => q.id === rev.id).status, 'sent')
   assert.equal(send.json.data.totalAmount, 5000 + 3000 * 2)
   assert.equal(Q.rows.find(q => q.id === 'Q1').status, 'superseded')
+})
+
+// ── Restore Original Quote ────────────────────────────────────────────────────
+
+const restore = (id, role = 'super_admin') => call('POST', `/quotes/${id}/restore-original`, undefined, role)
+
+test('restore: cancels the unsent revision and returns the original to payable, untouched, with audit records', async () => {
+  const origSnap = cl({ q: { ...Q.rows[0], status: 'sent' }, items: P.productQuoteItem.rows.filter(i => i.quoteId === 'Q1') })
+  const rev = await makeRevision()
+  const revItems = cl(P.productQuoteItem.rows.filter(i => i.quoteId === rev.id))
+  const r = await restore(rev.id)
+  assert.equal(r.status, 200, JSON.stringify(r.json))
+  assert.equal(Q.rows.find(q => q.id === rev.id).status, 'cancelled')
+  assert.deepEqual(cl(Q.rows.find(q => q.id === 'Q1')), origSnap.q)                                   // incl. link, reference, amounts, payment fields
+  assert.deepEqual(cl(P.productQuoteItem.rows.filter(i => i.quoteId === 'Q1')), origSnap.items)
+  assert.deepEqual(cl(P.productQuoteItem.rows.filter(i => i.quoteId === rev.id)), revItems)           // revision kept for history
+  assert.equal(leadRow.quoteStatus, 'sent')
+  const ev = P.flowEventLog.rows.find(e => e.eventType === 'quote_original_restored')
+  assert.equal(ev.metadata.originalQuoteId, 'Q1'); assert.equal(ev.metadata.cancelledRevisionId, rev.id); assert.match(ev.reason, /restored the original/)
+  assert.ok(P.adminAuditEvent.rows.some(e => e.action === 'quote.restore_original' && e.targetId === rev.id))
+  assert.equal(env.sent.telegram.length, 0)                                                            // nothing sent to the customer
+  // the original link works again: a payment on it now completes normally
+  await paystack.handleProductQuotePayment(charge('Q1', 'ref_old'))
+  assert.equal(Q.rows.find(q => q.id === 'Q1').paymentStatus, 'paid'); assert.equal(P.fulfillmentOrder.rows.length, 1)
+  assert.equal(P.paymentTransaction.rows[0].status, 'success')
+})
+
+test('restore also works for an approved-but-unsent revision, and the customer can then adjust again', async () => {
+  const rev = await makeRevision(); await quoteSvc.approveQuote(rev.id, 'admin')
+  assert.equal((await restore(rev.id)).status, 200)
+  assert.equal(Q.rows.find(q => q.id === 'Q1').status, 'sent')
+  const again = await makeRevision()
+  assert.equal(again.status, 'pending_review')
+})
+
+test('restore is Super Admin only', async () => {
+  const rev = await makeRevision()
+  for (const role of ['skincare_admin', 'clinical_reviewer']) assert.equal((await restore(rev.id, role)).status, 403, role)
+  assert.equal(Q.rows.find(q => q.id === rev.id).status, 'pending_review'); assert.equal(Q.rows.find(q => q.id === 'Q1').status, 'superseded')
+  assert.equal(P.flowEventLog.rows.filter(e => e.eventType === 'quote_original_restored').length, 0)
+})
+
+test('restore is refused when the original is paid, a payment is held on it, the revision was sent or paid, or it is not a revision', async () => {
+  const rev = await makeRevision()
+  const snap = cl(Q.rows)
+  // original already paid
+  Object.assign(Q.rows[0], { paymentStatus: 'paid', paidAt: new Date() })
+  let r = await restore(rev.id); assert.equal(r.status, 409); assert.match(r.json.message, /already been paid/)
+  Object.assign(Q.rows[0], { paymentStatus: 'pending', paidAt: null })
+  // a payment was held on the original while superseded
+  await paystack.handleProductQuotePayment(charge('Q1', 'ref_held'))
+  r = await restore(rev.id); assert.equal(r.status, 409); assert.match(r.json.message, /reconcile/)
+  P.paymentTransaction.rows.length = 0
+  // revision sent / paid
+  const revRow = Q.rows.find(q => q.id === rev.id)
+  Object.assign(revRow, { status: 'sent', sentAt: new Date() })
+  r = await restore(rev.id); assert.equal(r.status, 409); assert.match(r.json.message, /already been sent/)
+  Object.assign(revRow, { status: 'sent', paymentStatus: 'paid', paidAt: new Date() })
+  r = await restore(rev.id); assert.equal(r.status, 409)
+  Object.assign(revRow, { status: 'pending_review', sentAt: null, paymentStatus: 'pending', paidAt: null })
+  // not a customer revision at all
+  Q.rows.push({ id: 'QX', leadId: 'L1', status: 'pending_review', notes: 'manual', paymentStatus: 'pending', paidAt: null, createdAt: new Date() })
+  r = await restore('QX'); assert.equal(r.status, 409); assert.match(r.json.message, /not a customer-requested revision/)
+  assert.equal(Q.rows.find(q => q.id === 'Q1').status, 'superseded')  // never restored through any refused path
+  assert.equal(Q.rows.find(q => q.id === rev.id).status, 'pending_review')
+  assert.equal(P.flowEventLog.rows.filter(e => e.eventType === 'quote_original_restored').length, 0)
+})
+
+test('repeated and concurrent restore requests succeed exactly once', async () => {
+  const rev = await makeRevision()
+  const results = await Promise.all([restore(rev.id), restore(rev.id), restore(rev.id)])
+  assert.deepEqual(results.map(r => r.status).sort(), [200, 409, 409])
+  assert.equal((await restore(rev.id)).status, 409)
+  assert.equal(P.flowEventLog.rows.filter(e => e.eventType === 'quote_original_restored').length, 1)
+  assert.equal(Q.rows.find(q => q.id === 'Q1').status, 'sent')
+})
+
+test('restore vs approve race: a cancelled revision cannot be approved afterwards', async () => {
+  const rev = await makeRevision()
+  const realFind = Q.findUnique
+  let armed = true
+  Q.findUnique = async (a) => { const r = await realFind(a); if (armed && a.where.id === rev.id) { armed = false; await restoreAfterRead() } return r }
+  const restoreAfterRead = async () => { Q.findUnique = realFind; await quoteSvc.restoreOriginalQuote(rev.id, 'admin') }
+  await assert.rejects(quoteSvc.approveQuote(rev.id, 'admin'), /status changed|cancelled|only quotes pending review/)
+  assert.equal(Q.rows.find(q => q.id === rev.id).status, 'cancelled')
 })

@@ -16,7 +16,9 @@ const {
   getQuotesForLead,
   getLatestActiveQuote,
   sendDiagnosisAndQuote,
+  restoreOriginalQuote,
 } = require('../services/productQuoteService')
+const adminAuth = require('../services/adminAuthService')
 
 const VALID_REVIEW_STATUSES = ['pending_review', 'approved', 'rejected']
 
@@ -269,6 +271,17 @@ async function deleteQuoteItem(req, res) {
   }
 }
 
+// POST /api/products/quotes/:quoteId/restore-original  (Super Admin only; :quoteId is the customer revision)
+async function restoreOriginal(req, res) {
+  try {
+    const result = await restoreOriginalQuote(req.params.quoteId, adminAuth.actorOf ? adminAuth.actorOf(req) : 'admin')
+    await adminAuth.audit(req, 'quote.restore_original', { targetType: 'ProductQuote', targetId: req.params.quoteId, meta: result })
+    res.json({ success: true, data: result })
+  } catch (err) {
+    res.status(err.status || 400).json({ success: false, message: err.message })
+  }
+}
+
 async function reviewQuote(req, res) {
   try {
     const { action } = req.body
@@ -336,5 +349,6 @@ module.exports = {
   postQuoteItem,
   deleteQuoteItem,
   reviewQuote,
+  restoreOriginal,
   sendQuote,
 }
