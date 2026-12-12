@@ -214,6 +214,10 @@ async function recomputeQuoteTotal(quoteId) {
 }
 
 async function updateQuoteItem(quoteId, itemId, fields) {
+  if (fields.quantity != null) {
+    const q = Number(fields.quantity)
+    if (!Number.isInteger(q) || q < 1) throw new Error('Quantity must be a whole number of at least 1')
+  }
   // Fetch existing item before update so we can sync catalog price if editedPrice changed
   const existing = await prisma.productQuoteItem.findUnique({ where: { id: itemId } })
 
@@ -249,7 +253,81 @@ async function updateQuoteItem(quoteId, itemId, fields) {
   return { ...updated, _catalogPriceUpdated: !!(fields.editedPrice != null && updated.productId) }
 }
 
+// ── Admin quote editing: add / remove products ────────────────────────────────
+
+class QuoteEditError extends Error {
+  constructor(message, status = 400) { super(message); this.status = status }
+}
+
+// Products may only be added/removed while the quote awaits admin review, so an
+// approved/sent quote can never change without going back through approval.
+async function loadEditableQuote(quoteId) {
+  const quote = await prisma.productQuote.findUnique({ where: { id: quoteId }, include: { items: true } })
+  if (!quote) throw new QuoteEditError('Quote not found', 404)
+  if (quote.status !== 'pending_review') {
+    throw new QuoteEditError(`Quote is ${quote.status} and can no longer be edited — only quotes pending review can be changed`, 409)
+  }
+  return quote
+}
+
+/**
+ * Adds a product from the EXISTING catalogue (SkincareProduct) to a pending-review quote.
+ * Catalogue name/category/price are copied the same way generateQuoteForLead does.
+ */
+async function addQuoteItem(quoteId, productId, quantity = 1) {
+  const qty = Number(quantity)
+  if (!Number.isInteger(qty) || qty < 1) throw new QuoteEditError('Quantity must be a whole number of at least 1')
+  if (!productId) throw new QuoteEditError('productId is required')
+
+  const quote = await loadEditableQuote(quoteId)
+  if (quote.items.some(i => i.productId === productId)) {
+    throw new QuoteEditError('This product is already in the quote — adjust its quantity instead', 409)
+  }
+
+  const product = await prisma.skincareProduct.findUnique({ where: { id: productId } })
+  if (!product || product.isActive === false || (product.reviewStatus && product.reviewStatus !== 'approved')) {
+    throw new QuoteEditError('Product not found in the active catalogue', 404)
+  }
+
+  const unitPrice = product.price || 0
+  const item = await prisma.productQuoteItem.create({
+    data: {
+      quoteId,
+      productId:   product.id,
+      productName: product.productName,
+      routineStep: product.category,
+      quantity:    qty,
+      unitPrice,
+      editedPrice: null,
+      subtotal:    unitPrice * qty,
+      notes:       product.description ? product.description.slice(0, 100) : null,
+    },
+  })
+  await recomputeQuoteTotal(quoteId)
+  console.log(`[ProductQuote] item_added | quoteId=${quoteId} productId=${productId} qty=${qty}`)
+  return item
+}
+
+async function removeQuoteItem(quoteId, itemId) {
+  const quote = await loadEditableQuote(quoteId)
+  if (!quote.items.some(i => i.id === itemId)) throw new QuoteEditError('Item not found on this quote', 404)
+  await prisma.productQuoteItem.delete({ where: { id: itemId } })
+  await recomputeQuoteTotal(quoteId)
+  console.log(`[ProductQuote] item_removed | quoteId=${quoteId} itemId=${itemId}`)
+}
+
+// A quote must have at least one item and a positive total to be approved or sent.
+function assertQuoteValid(quote) {
+  const items = quote.items || []
+  if (items.length === 0) throw new QuoteEditError('Quote is empty — add at least one product before approving')
+  const total = items.reduce((s, i) => s + (i.editedPrice != null ? i.editedPrice : i.unitPrice) * i.quantity, 0)
+  if (!(total > 0)) throw new QuoteEditError('Quote total must be greater than ₦0 — set a price for each product')
+}
+
 async function approveQuote(quoteId, reviewedBy) {
+  const existing = await prisma.productQuote.findUnique({ where: { id: quoteId }, include: { items: true } })
+  if (!existing) throw new QuoteEditError('Quote not found', 404)
+  assertQuoteValid(existing)
   const quote = await prisma.productQuote.update({
     where: { id: quoteId },
     data: {
@@ -334,6 +412,8 @@ async function sendDiagnosisAndQuote(leadId, quoteId) {
     console.log(`[ProductQuote] blocked_auto_send_requires_admin_review | leadId=${leadId} quoteId=${quote.id}`)
     throw new Error('Quote must be approved by admin before sending — please review prices in CRM first')
   }
+
+  assertQuoteValid(quote)
 
   // Refresh total from items before sending
   await recomputeQuoteTotal(quote.id)
@@ -441,6 +521,9 @@ async function sendDiagnosisAndQuote(leadId, quoteId) {
 module.exports = {
   generateQuoteForLead,
   updateQuoteItem,
+  addQuoteItem,
+  removeQuoteItem,
+  QuoteEditError,
   approveQuote,
   markQuoteSent,
   getQuotesForLead,

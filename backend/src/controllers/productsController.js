@@ -9,6 +9,8 @@ const { uploadProductImage }    = require('../services/productImageService')
 const {
   generateQuoteForLead,
   updateQuoteItem,
+  addQuoteItem,
+  removeQuoteItem,
   approveQuote,
   markQuoteSent,
   getQuotesForLead,
@@ -244,6 +246,29 @@ async function patchQuoteItem(req, res) {
   }
 }
 
+async function postQuoteItem(req, res) {
+  try {
+    const { quoteId } = req.params
+    const { productId, quantity } = req.body || {}
+    const item = await addQuoteItem(quoteId, productId, quantity == null ? 1 : quantity)
+    const quote = await prisma.productQuote.findUnique({ where: { id: quoteId }, include: { items: true } })
+    res.status(201).json({ success: true, data: { item, quote } })
+  } catch (err) {
+    res.status(err.status || 400).json({ success: false, message: err.message })
+  }
+}
+
+async function deleteQuoteItem(req, res) {
+  try {
+    const { quoteId, itemId } = req.params
+    await removeQuoteItem(quoteId, itemId)
+    const quote = await prisma.productQuote.findUnique({ where: { id: quoteId }, include: { items: true } })
+    res.json({ success: true, data: { quote } })
+  } catch (err) {
+    res.status(err.status || 400).json({ success: false, message: err.message })
+  }
+}
+
 async function reviewQuote(req, res) {
   try {
     const { action } = req.body
@@ -285,7 +310,9 @@ async function sendQuote(req, res) {
     console.error('[Products] sendQuote:', err.message)
     const is4xx = err.message.includes('already sent') ||
                   err.message.includes('No active quote') ||
-                  err.message.includes('must be approved')
+                  err.message.includes('must be approved') ||
+                  err.message.includes('Quote is empty') ||
+                  err.message.includes('total must be')
     res.status(is4xx ? 400 : 500).json({ success: false, message: err.message })
   }
 }
@@ -305,6 +332,8 @@ module.exports = {
   getQuotes,
   getLeadQuote,
   patchQuoteItem,
+  postQuoteItem,
+  deleteQuoteItem,
   reviewQuote,
   sendQuote,
 }
