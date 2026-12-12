@@ -14,6 +14,7 @@ import ContactPage from './pages/ContactPage.jsx'
 import AcademyPage from './pages/AcademyPage.jsx'
 import AcademySuccessPage from './pages/AcademySuccessPage.jsx'
 import BundlePage from './pages/BundlePage.jsx'
+import MiniAppAdjustPage from './pages/MiniAppAdjustPage.jsx'
 import { checkAdminSession, logoutAdmin } from './api/index.js'
 
 // ---------------------------------------------------------------------------
@@ -202,6 +203,8 @@ export default function App() {
         <Route path="/terms-of-service" element={<Layout><TermsOfServicePage /></Layout>} />
         <Route path="/contact" element={<Layout><ContactPage /></Layout>} />
         <Route path="/admin" element={<AdminView />} />
+        {/* Telegram Mini App (no site chrome; authenticated by Telegram initData) */}
+        <Route path="/miniapp/adjust" element={<MiniAppAdjustPage />} />
       </Routes>
     </>
   )

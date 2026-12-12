@@ -1,5 +1,7 @@
 'use strict'
 
+const { miniAppUrl } = require('./miniAppAuthService')
+
 const https  = require('https')
 const crypto = require('crypto')
 const prisma = require('../lib/prisma')
@@ -617,7 +619,10 @@ async function sendDiagnosisAndQuote(leadId, quoteId) {
   console.log(`[QuoteService] sending diagnosis+quote | leadId=${leadId} quoteId=${freshQuote.id} total=₦${freshQuote.totalAmount} hasPaymentLink=${!!paymentLink} checkoutUrl=${freshQuote.checkoutUrl || 'n/a'}`)
 
   const sendResult = await sendTelegramToUser(lead.telegramChatId, message, LEAD_BOT_TOKEN, {
-    reply_markup: { inline_keyboard: [[{ text: '🛍️ Adjust My Products', callback_data: `aj:o:${quote.id}` }]] },
+    // Mini App (web_app) button when MINIAPP_BASE_URL is configured; otherwise the callback fallback.
+    reply_markup: { inline_keyboard: [[miniAppUrl(quote.id)
+      ? { text: '🛍️ Adjust My Products', web_app: { url: miniAppUrl(quote.id) } }
+      : { text: '🛍️ Adjust My Products', callback_data: `aj:o:${quote.id}` }]] },
   })
   const now = new Date()
 
