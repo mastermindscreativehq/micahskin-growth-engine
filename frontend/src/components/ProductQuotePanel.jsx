@@ -8,6 +8,7 @@ import {
   removeQuoteItem,
   fetchProducts,
   reviewQuote,
+  restoreOriginalQuote,
   sendDiagnosisAndQuote,
 } from '../api/index.js'
 
@@ -31,6 +32,7 @@ const QUOTE_STATUS_STYLE = {
   sent:           'bg-green-100 text-green-700',
   paid:           'bg-emerald-100 text-emerald-800',
   cancelled:      'bg-gray-100 text-gray-500',
+  superseded:     'bg-gray-100 text-gray-500',
 }
 
 const PAYMENT_STATUS_STYLE = {
@@ -371,6 +373,23 @@ function QuoteCard({ quote, onRefresh, leadId, lead, canApprove }) {
     }
   }
 
+  async function handleRestoreOriginal() {
+    if (!window.confirm(
+      'Cancel this customer-requested revision and restore the ORIGINAL quote?\n\n' +
+      'The original quote (and its existing payment link) becomes payable again. The customer is not messaged automatically.'
+    )) return
+    setActioning('restore')
+    try {
+      await restoreOriginalQuote(quote.id)
+      showToast('Revision cancelled — original quote restored')
+      onRefresh()
+    } catch (err) {
+      showToast(err?.message || 'Restore failed', false)
+    } finally {
+      setActioning(null)
+    }
+  }
+
   async function handleSendDiagnosisAndQuote() {
     if (!window.confirm(
       `Send the full Diagnosis + Quote to ${lead?.fullName || 'this lead'} via Telegram?\n\n` +
@@ -391,7 +410,7 @@ function QuoteCard({ quote, onRefresh, leadId, lead, canApprove }) {
     }
   }
 
-  const readOnly = quote.status === 'sent' || quote.status === 'cancelled' || quote.status === 'paid' || quote.paymentStatus === 'paid'
+  const readOnly = quote.status === 'sent' || quote.status === 'cancelled' || quote.status === 'superseded' || quote.status === 'paid' || quote.paymentStatus === 'paid'
   const statusStyle = QUOTE_STATUS_STYLE[quote.status] || 'bg-gray-100 text-gray-500'
 
   // Recompute displayed total from items (reflects in-browser edits before save)
@@ -436,6 +455,19 @@ function QuoteCard({ quote, onRefresh, leadId, lead, canApprove }) {
           </span>
         )}
       </div>
+
+      {/* Customer-requested revision (created from Telegram "Adjust My Products") */}
+      {(() => {
+        const m = /^\[customer-revision of:(\S+) budget:(\d+|none)\]/.exec(quote.notes || '')
+        if (!m) return null
+        return (
+          <div className="rounded border border-amber-200 bg-amber-50 px-2 py-1.5 text-xs text-amber-800">
+            <span className="font-semibold">Customer-requested changes</span> to quote …{m[1].slice(-8)} ·{' '}
+            Preferred budget: {m[2] === 'none' ? 'not specified' : `₦${Number(m[2]).toLocaleString('en-NG')}`}
+            {quote.status === 'pending_review' && <span> · Edit, then Super Admin approves and sends. The original quote is unchanged.</span>}
+          </div>
+        )
+      })()}
 
       {/* Items table */}
       {quote.items && quote.items.length > 0 ? (
@@ -501,6 +533,17 @@ function QuoteCard({ quote, onRefresh, leadId, lead, canApprove }) {
                 </button>
                 <span className="text-[10px] text-amber-600 font-medium">Approve before sending</span>
               </>
+            )}
+
+            {/* Super Admin: undo a customer revision that has not been sent */}
+            {canApprove && /^\[customer-revision of:/.test(quote.notes || '') && (quote.status === 'pending_review' || quote.status === 'approved') && (
+              <button
+                disabled={!!actioning}
+                onClick={handleRestoreOriginal}
+                className="rounded border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+              >
+                {actioning === 'restore' ? '…' : 'Restore Original Quote'}
+              </button>
             )}
 
             {/* Send Diagnosis + Quote — only unlocked after admin approves */}

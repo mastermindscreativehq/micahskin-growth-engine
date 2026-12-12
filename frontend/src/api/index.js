@@ -508,6 +508,10 @@ export async function reviewQuote(quoteId, action) {
   })
 }
 
+export async function restoreOriginalQuote(revisionId) {
+  return protectedFetch(`${BASE_URL}/api/products/quotes/${revisionId}/restore-original`, { method: 'POST' })
+}
+
 export async function getLeadQuote(leadId) {
   return protectedFetch(`${BASE_URL}/api/products/leads/${leadId}/quote`)
 }

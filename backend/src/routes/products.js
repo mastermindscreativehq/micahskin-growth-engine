@@ -20,6 +20,7 @@ const {
   postQuoteItem,
   deleteQuoteItem,
   reviewQuote,
+  restoreOriginal,
   sendQuote,
 } = require('../controllers/productsController')
 
@@ -47,6 +48,7 @@ router.patch('/quotes/:quoteId/items/:itemId', patchQuoteItem)
 router.post('/quotes/:quoteId/items',            postQuoteItem)
 router.delete('/quotes/:quoteId/items/:itemId', deleteQuoteItem)
 router.post('/quotes/:quoteId/review',         superAdminQuoteApproval, reviewQuote)
+router.post('/quotes/:quoteId/restore-original', superAdminQuoteApproval, restoreOriginal)
 
 // ── Catalog — parameterized last ─────────────────────────────────────────────
 router.get('/',       listProducts)
