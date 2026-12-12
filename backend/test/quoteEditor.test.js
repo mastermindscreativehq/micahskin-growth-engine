@@ -44,7 +44,14 @@ const stub = (rel, exports) => {
   require.cache[id] = { id, filename: id, loaded: true, exports }
 }
 stub('lib/prisma.js', prisma)
-stub('middleware/requireAuth.js', (req, res, next) => (req.headers['x-admin'] ? next() : res.status(401).json({ success: false })))
+// Stand-in for the session check only: role comes from x-role. Permission rules are the REAL adminAuthService.can.
+const adminAuth = require('../src/services/adminAuthService')
+const fakeAuth = (req, res, next) => (req.headers['x-admin'] ? next() : res.status(401).json({ success: false }))
+fakeAuth.permission = (perm) => (req, res, next) => {
+  if (!req.headers['x-admin']) return res.status(401).json({ success: false })
+  return adminAuth.can(req.headers['x-role'] || 'super_admin', perm) ? next() : res.status(403).json({ success: false, message: 'Your role is not permitted to do this' })
+}
+stub('middleware/requireAuth.js', fakeAuth)
 stub('services/telegramService.js', { sendTelegramToUser: async () => ({ success: true }), sendTelegramMessage: async () => ({}) })
 stub('services/productMatchService.js', { matchProductsForLeadId: async () => null })
 stub('services/productIngestionService.js', {})
@@ -56,8 +63,8 @@ const quoteSvc = require('../src/services/productQuoteService')
 const router = require('../src/routes/products')
 
 let server, base
-async function call(method, p, body, admin = true) {
-  const res = await fetch(base + p, { method, headers: { 'content-type': 'application/json', ...(admin ? { 'x-admin': '1' } : {}) }, body: body ? JSON.stringify(body) : undefined })
+async function call(method, p, body, admin = true, role) {
+  const res = await fetch(base + p, { method, headers: { 'content-type': 'application/json', ...(admin ? { 'x-admin': '1' } : {}), ...(role ? { 'x-role': role } : {}) }, body: body ? JSON.stringify(body) : undefined })
   return { status: res.status, json: await res.json().catch(() => ({})) }
 }
 
@@ -242,6 +249,44 @@ test('end to end: add, remove, qty, price edit, approve, send keep totals consis
   assert.equal((await call('POST', '/quotes/qt1/review', { action: 'send' })).status, 200)
   assert.equal(db.products.find(p => p.id === 'p1').price, 5000)
   assert.equal(db.products.find(p => p.id === 'p2').price, 3000)
+})
+
+test('regression: Super Admin can approve and send; Skincare Admin cannot approve or send', async () => {
+  // Skincare Admin: blocked from approve, review-send and send-quote; quote left untouched
+  const a = await call('POST', '/quotes/qt1/review', { action: 'approve' }, true, 'skincare_admin')
+  assert.equal(a.status, 403)
+  assert.equal(db.quotes[0].status, 'pending_review')
+
+  // Super Admin approves
+  assert.equal((await call('POST', '/quotes/qt1/review', { action: 'approve' }, true, 'super_admin')).status, 200)
+  assert.equal(db.quotes[0].status, 'approved')
+
+  // Skincare Admin still cannot send an approved quote
+  assert.equal((await call('POST', '/quotes/qt1/review', { action: 'send' }, true, 'skincare_admin')).status, 403)
+  assert.equal((await call('POST', '/leads/l1/send-quote', { quoteId: 'qt1' }, true, 'skincare_admin')).status, 403)
+  assert.equal(db.quotes[0].status, 'approved')
+
+  // Super Admin can send
+  assert.equal((await call('POST', '/quotes/qt1/review', { action: 'send' }, true, 'super_admin')).status, 200)
+  assert.equal(db.quotes[0].status, 'sent')
+})
+
+test('regression: clinical reviewer cannot approve; unapproved quote cannot be sent even by Super Admin', async () => {
+  assert.equal((await call('POST', '/quotes/qt1/review', { action: 'approve' }, true, 'clinical_reviewer')).status, 403)
+  assert.equal((await call('POST', '/quotes/qt1/review', { action: 'send' }, true, 'super_admin')).status, 403)
+  assert.equal((await call('POST', '/leads/l1/send-quote', { quoteId: 'qt1' }, true, 'super_admin')).status, 403)
+  assert.equal(db.quotes[0].status, 'pending_review')
+})
+
+test('regression: Skincare Admin keeps product/quote editing and catalogue access', async () => {
+  const role = 'skincare_admin'
+  assert.equal((await call('GET', '/?search=serum', null, true, role)).status, 200)
+  assert.equal((await call('POST', '/quotes/qt1/items', { productId: 'p2' }, true, role)).status, 201)
+  const added = db.items.find(i => i.productId === 'p2')
+  assert.equal((await call('PATCH', `/quotes/qt1/items/${added.id}`, { quantity: 2 }, true, role)).status, 200)
+  assert.equal((await call('DELETE', `/quotes/qt1/items/${added.id}`, null, true, role)).status, 200)
+  assert.equal(adminAuth.can('super_admin', 'quote:approve'), true)
+  assert.equal(adminAuth.can('skincare_admin', 'quote:approve'), false)
 })
 
 test('service: totals use editedPrice when present', async () => {

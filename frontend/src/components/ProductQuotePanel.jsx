@@ -348,7 +348,7 @@ function AddProductControl({ quote, onAdded }) {
 
 // ── Quote card ────────────────────────────────────────────────────────────────
 
-function QuoteCard({ quote, onRefresh, leadId, lead }) {
+function QuoteCard({ quote, onRefresh, leadId, lead, canApprove }) {
   const [actioning, setActioning]   = useState(null)
   const [toast,     setToast]       = useState(null)
   const [sending,   setSending]     = useState(false)
@@ -486,7 +486,10 @@ function QuoteCard({ quote, onRefresh, leadId, lead }) {
 
         {!readOnly && (
           <div className="flex flex-wrap items-center gap-2">
-            {quote.status === 'pending_review' && (
+            {quote.status === 'pending_review' && !canApprove && (
+              <span className="text-[10px] text-amber-600 font-medium">Awaiting Super Admin approval</span>
+            )}
+            {quote.status === 'pending_review' && canApprove && (
               <>
                 <button
                   disabled={!!actioning || !quote.items?.length || !(computedTotal > 0)}
@@ -501,7 +504,7 @@ function QuoteCard({ quote, onRefresh, leadId, lead }) {
             )}
 
             {/* Send Diagnosis + Quote — only unlocked after admin approves */}
-            {quote.status === 'approved' && (
+            {quote.status === 'approved' && canApprove && (
               <button
                 disabled={sending}
                 onClick={handleSendDiagnosisAndQuote}
@@ -530,7 +533,8 @@ function QuoteCard({ quote, onRefresh, leadId, lead }) {
  * Renders inside the expanded lead row in the Leads CRM tab.
  * Collapsible. Shows matched products, quote builder, and send button.
  */
-export default function ProductQuotePanel({ lead }) {
+export default function ProductQuotePanel({ lead, role }) {
+  const canApprove = role === 'super_admin'
   const [open,    setOpen]    = useState(false)
   const [match,   setMatch]   = useState(null)
   const [quotes,  setQuotes]  = useState([])
@@ -682,6 +686,7 @@ export default function ProductQuotePanel({ lead }) {
                       lead={lead}
                       leadId={lead.id}
                       onRefresh={loadData}
+                      canApprove={canApprove}
                     />
                   ))}
                 </div>

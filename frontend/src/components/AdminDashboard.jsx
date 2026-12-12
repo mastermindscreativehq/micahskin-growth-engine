@@ -336,7 +336,7 @@ function RecentList({ title, items, type }) {
 
 // ── Leads Tab ────────────────────────────────────────────────────────────────
 
-function LeadsTab() {
+function LeadsTab({ role }) {
   // /admin?lead=<id> (Telegram review alert link) opens that lead directly
   const linkedLead = new URLSearchParams(window.location.search).get('lead') || ''
   const [search, setSearch] = useState(linkedLead)
@@ -1051,7 +1051,7 @@ function LeadsTab() {
 
                         {/* Product Intelligence Panel — matched products, quote builder */}
                         {lead.primaryConcern && (
-                          <ProductQuotePanel lead={lead} />
+                          <ProductQuotePanel lead={lead} role={role} />
                         )}
 
                         {/* Fulfillment Panel — order packing/delivery for paid product quotes */}
@@ -3944,7 +3944,7 @@ export default function AdminDashboard({ onBack, onLogout, role }) {
         {activeTab === 'skinreview' && <SkinReviewQueue defaultStatus={clinical ? 'escalated' : 'pending_review'} />}
         {activeTab === 'admins' && role === 'super_admin' && <AdminUsersPanel />}
         {activeTab === 'overview'  && <OverviewTab />}
-        {activeTab === 'leads'     && <LeadsTab />}
+        {activeTab === 'leads'     && <LeadsTab role={role} />}
         {activeTab === 'academy'   && <AcademyTab />}
         {activeTab === 'scraping'  && <ScrapingTab />}
         {activeTab === 'products'  && <ProductsTab />}
