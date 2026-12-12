@@ -8,6 +8,8 @@ const { sendTelegramToUser }    = require('../services/telegramService')
 const { handleAssessmentPaymentWebhook } = require('../services/assessmentPaymentService')
 const { ASSESSMENT_PAYMENT_TYPE } = require('../config/assessmentConfig')
 
+const deps = { paystackGet: (...a) => paystackGet(...a) } // seam for tests
+
 const LEAD_BOT_TOKEN = process.env.TELEGRAM_LEAD_BOT_TOKEN
 const ADMIN_CHAT_ID  = process.env.TELEGRAM_ADMIN_CHAT_ID
 
@@ -151,7 +153,7 @@ async function handleProductQuotePayment(event) {
   }
 
   // Verify transaction with Paystack API
-  const verify = await paystackGet(`/transaction/verify/${encodeURIComponent(reference)}`)
+  const verify = await deps.paystackGet(`/transaction/verify/${encodeURIComponent(reference)}`)
   if (!verify.status || verify.data?.status !== 'success') {
     console.error(`[PaystackWebhook] verification failed | ref=${reference} paystackStatus=${verify.data?.status}`)
     return
@@ -182,8 +184,26 @@ async function handleProductQuotePayment(event) {
 
   const paidAt = paid_at ? new Date(paid_at) : new Date()
 
-  // Atomic DB update
+  // A charge against a quote that a customer revision has superseded is RECORDED but never fulfilled:
+  // the payment row is kept (status 'held_superseded', excluded from revenue which counts 'success'),
+  // no quote/lead is marked paid and no fulfilment order is created. Admin reconciles (refund or honour).
+  // Re-read inside the transaction so a supersede that lands just before this write is still seen.
+  let heldSuperseded = false
   await prisma.$transaction(async (tx) => {
+    const current = await tx.productQuote.findUnique({ where: { id: quoteId } })
+    if (current && current.status === 'superseded') {
+      heldSuperseded = true
+      await tx.paymentTransaction.create({
+        data: {
+          leadId, quoteId, paystackReference: reference, amount: amountNgn, currency: 'NGN',
+          status: 'held_superseded', channel: channel || null, paidAt: paid_at ? new Date(paid_at) : new Date(), rawPayload: event.data,
+        },
+      })
+      await tx.flowEventLog.create({
+        data: { leadId, eventType: 'payment_on_superseded_quote', reason: 'payment received on a quote replaced by a customer revision — held for admin reconciliation', metadata: { quoteId, reference, amount: amountNgn } },
+      })
+      return
+    }
     const paymentTx = await tx.paymentTransaction.create({
       data: {
         leadId,
@@ -264,6 +284,20 @@ async function handleProductQuotePayment(event) {
       console.log(`[Fulfillment] awaiting address | leadId=${leadId}`)
     }
   })
+
+  if (heldSuperseded) {
+    console.warn(`[PaystackWebhook] payment_held_superseded_quote | quoteId=${quoteId} ref=${reference} amount=₦${amountNgn}`)
+    if (ADMIN_CHAT_ID && LEAD_BOT_TOKEN) {
+      await sendTelegramToUser(ADMIN_CHAT_ID,
+        `⚠️ <b>Payment received on a SUPERSEDED quote</b>\n\nLead: ${lead.fullName}\nAmount: ₦${amountNgn.toLocaleString('en-NG')}\nOld quote: ...${quoteId.slice(-8)}\nRef: ${reference}\n\nNo order was created and nothing was marked paid. Reconcile in CRM: refund, or approve a quote for this amount.`,
+        LEAD_BOT_TOKEN).catch(() => {})
+    }
+    if (lead.telegramChatId) {
+      await sendTelegramToUser(lead.telegramChatId,
+        'We received your payment ✅ Because you asked to adjust your products, our team is confirming it against your updated quote and will message you shortly. 🌿', LEAD_BOT_TOKEN).catch(() => {})
+    }
+    return
+  }
 
   await prisma.messageLog.create({
     data: {
@@ -394,4 +428,4 @@ async function paystackWebhook(req, res) {
   }
 }
 
-module.exports = { selectPackage, paystackWebhook }
+module.exports = { selectPackage, paystackWebhook, handleProductQuotePayment, _deps: deps }

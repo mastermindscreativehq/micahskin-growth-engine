@@ -31,6 +31,7 @@ const QUOTE_STATUS_STYLE = {
   sent:           'bg-green-100 text-green-700',
   paid:           'bg-emerald-100 text-emerald-800',
   cancelled:      'bg-gray-100 text-gray-500',
+  superseded:     'bg-gray-100 text-gray-500',
 }
 
 const PAYMENT_STATUS_STYLE = {
@@ -391,7 +392,7 @@ function QuoteCard({ quote, onRefresh, leadId, lead, canApprove }) {
     }
   }
 
-  const readOnly = quote.status === 'sent' || quote.status === 'cancelled' || quote.status === 'paid' || quote.paymentStatus === 'paid'
+  const readOnly = quote.status === 'sent' || quote.status === 'cancelled' || quote.status === 'superseded' || quote.status === 'paid' || quote.paymentStatus === 'paid'
   const statusStyle = QUOTE_STATUS_STYLE[quote.status] || 'bg-gray-100 text-gray-500'
 
   // Recompute displayed total from items (reflects in-browser edits before save)

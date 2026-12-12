@@ -312,6 +312,7 @@ async function sendQuote(req, res) {
                   err.message.includes('No active quote') ||
                   err.message.includes('must be approved') ||
                   err.message.includes('Quote is empty') ||
+                  err.message.includes('superseded') ||
                   err.message.includes('total must be')
     res.status(is4xx ? 400 : 500).json({ success: false, message: err.message })
   }

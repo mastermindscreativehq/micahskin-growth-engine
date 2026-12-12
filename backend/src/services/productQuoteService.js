@@ -446,18 +446,37 @@ async function createCustomerRevisionQuote({ leadId, baseQuoteId, selections, bu
   }
 
   const totalAmount = items.reduce((s, i) => s + (i.editedPrice != null ? i.editedPrice : i.unitPrice) * i.quantity, 0)
-  const budgetNote = budgetValue ? `₦${budgetValue.toLocaleString('en-NG')}` : 'not specified'
-  const revision = await prisma.productQuote.create({
-    data: {
-      leadId,
-      status:      'pending_review',
-      totalAmount,
-      currency:    base.currency || 'NGN',
-      notes:       `[customer-revision of:${base.id} budget:${budgetValue || 'none'}] Customer requested changes via Telegram. Preferred budget: ${budgetNote}.`,
-      items:       { create: items },
-    },
-    include: { items: true },
+
+  // Payment protection: the moment a revision exists, the original UNPAID quote stops being payable.
+  // Atomic claim — it only succeeds while the quote is still sent and unpaid, so a completed payment
+  // is never touched, and payment records / checkoutUrl / paymentReference are left exactly as they are.
+  // Paystack has no API to cancel an initialised transaction, so the old link cannot be killed at the
+  // provider; instead the webhook treats a charge on a superseded quote as "held" (see paystackController).
+  const claim = await prisma.productQuote.updateMany({
+    where: { id: base.id, status: 'sent', paymentStatus: { not: 'paid' }, paidAt: null },
+    data:  { status: 'superseded' },
   })
+  if (claim.count !== 1) throw new QuoteEditError('This quote can no longer be adjusted (already paid or changed)', 409)
+
+  const budgetNote = budgetValue ? `₦${budgetValue.toLocaleString('en-NG')}` : 'not specified'
+  let revision
+  try {
+    revision = await prisma.productQuote.create({
+      data: {
+        leadId,
+        status:      'pending_review',
+        totalAmount,
+        currency:    base.currency || 'NGN',
+        notes:       `[customer-revision of:${base.id} budget:${budgetValue || 'none'}] Customer requested changes via Telegram. Preferred budget: ${budgetNote}.`,
+        items:       { create: items },
+      },
+      include: { items: true },
+    })
+  } catch (err) {
+    // Creating the revision failed: put the original back so the customer is not left with a dead quote.
+    await prisma.productQuote.updateMany({ where: { id: base.id, status: 'superseded' }, data: { status: 'sent' } }).catch(() => {})
+    throw err
+  }
   console.log(`[ProductQuote] customer_revision_created awaiting_admin_review | quoteId=${revision.id} baseQuoteId=${base.id} leadId=${leadId} items=${items.length} total=₦${totalAmount}`)
   return revision
 }
@@ -472,7 +491,7 @@ async function getQuotesForLead(leadId) {
 
 async function getLatestActiveQuote(leadId) {
   return prisma.productQuote.findFirst({
-    where:   { leadId, status: { not: 'cancelled' } },
+    where:   { leadId, status: { notIn: ['cancelled', 'superseded'] } },
     include: { items: true },
     orderBy: { createdAt: 'desc' },
   })
@@ -508,6 +527,9 @@ async function sendDiagnosisAndQuote(leadId, quoteId) {
 
   // Hard guard — quote must be approved by admin before it can be sent.
   // This prevents any automated path from sending prices that haven't been reviewed.
+  if (quote.status === 'superseded') {
+    throw new Error('Quote has been superseded by a customer revision and can no longer be sent — send the revised quote instead')
+  }
   if (quote.status === 'pending_review') {
     console.log(`[ProductQuote] blocked_auto_send_requires_admin_review | leadId=${leadId} quoteId=${quote.id}`)
     throw new Error('Quote must be approved by admin before sending — please review prices in CRM first')

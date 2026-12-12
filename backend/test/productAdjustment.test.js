@@ -57,7 +57,7 @@ const type = async (text) => { await handleLeadWebhook({ body: { message: { chat
 const lastPanel = () => [...env.sent.telegram].reverse().find(m => m.chatId === chat && m.extra?.reply_markup)
 const buttons = () => lastPanel().extra.reply_markup.inline_keyboard.flat()
 const cbOf = (re) => buttons().find(b => re.test(b.text))?.callback_data
-const revisions = () => baseQ.rows.filter(q => q.id !== 'Q1')
+const revisions = () => baseQ.rows.filter(q => !['Q1', 'Q2', 'QO'].includes(q.id))
 const cl = (o) => JSON.parse(JSON.stringify(o))
 
 beforeEach(() => {
@@ -128,7 +128,10 @@ test('customer can remove, add catalogue products, change quantity and set a bud
 test('original quote, approval history, payment fields and lead state are untouched; catalogue prices unchanged', async () => {
   await tap('aj:o:Q1'); await tap(cbOf(/🗑 1/)); await tap('aj:p:0'); await tap('aj:a:p2'); await tap(cbOf(/Submit/))
   assert.equal(revisions().length, 1)
-  assert.deepEqual(cl(baseQ.rows.find(q => q.id === 'Q1')), snapshot.q)
+  // The ONLY change to the original is status sent -> superseded (it is no longer payable); everything else is intact.
+  const orig = cl(baseQ.rows.find(q => q.id === 'Q1'))
+  assert.equal(orig.status, 'superseded')
+  assert.deepEqual({ ...orig, status: 'sent' }, snapshot.q)
   assert.deepEqual(cl(P.productQuoteItem.rows.filter(i => i.quoteId === 'Q1')), snapshot.items)
   assert.deepEqual(cl(P.skincareProduct.rows), snapshot.products)
   assert.equal(P.lead.rows[0].quoteStatus, 'sent')
@@ -164,7 +167,12 @@ test('cannot start another request while one is awaiting admin review', async ()
   assert.equal(P.telegramSession.rows.length, 0)
   assert.equal(revisions().length, 1)
   // and the service refuses a second revision even if called directly
-  await assert.rejects(quoteSvc.createCustomerRevisionQuote({ leadId: 'L1', baseQuoteId: 'Q1', selections: [{ baseItemId: 'I1', quantity: 1 }] }), /already awaiting/)
+  await assert.rejects(quoteSvc.createCustomerRevisionQuote({ leadId: 'L1', baseQuoteId: 'Q1', selections: [{ baseItemId: 'I1', quantity: 1 }] }), /can be adjusted/)
+  // even for a different sent quote, a second pending revision for the lead is refused
+  baseQ.rows.push({ id: 'Q2', leadId: 'L1', status: 'sent', totalAmount: 1, paymentStatus: 'pending', paidAt: null, createdAt: new Date() })
+  P.productQuoteItem.rows.push({ id: 'I9', quoteId: 'Q2', productId: 'p2', productName: 'x', quantity: 1, unitPrice: 1, editedPrice: null })
+  await assert.rejects(quoteSvc.createCustomerRevisionQuote({ leadId: 'L1', baseQuoteId: 'Q2', selections: [{ baseItemId: 'I9', quantity: 1 }] }), /already awaiting/)
+  assert.equal(baseQ.rows.find(q => q.id === 'Q2').status, 'sent')
 })
 
 test('stale panel taps do not apply; stale list is re-rendered', async () => {
@@ -211,7 +219,7 @@ test('a revision is not sendable or approvable by the customer path; admin flow 
   assert.equal(approved.status, 'approved')
   // the original is still sent and uneditable
   await assert.rejects(quoteSvc.addQuoteItem('Q1', 'p2', 1), /can no longer be edited/)
-  assert.equal(baseQ.rows.find(q => q.id === 'Q1').status, 'sent')
+  assert.equal(baseQ.rows.find(q => q.id === 'Q1').status, 'superseded')
 })
 
 test('budget capture only runs while the budget prompt is open and never swallows normal messages', async () => {

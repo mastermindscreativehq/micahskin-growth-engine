@@ -245,13 +245,14 @@ async function submit(cb, answer, lead, chatId, verRaw) {
     await dropDraft(lead.id)
     await answer(cb.id, 'Submitted ✅')
 
+    await audit(lead.id, 'quote_superseded', { quoteId: draft.baseQuoteId, supersededBy: revision.id, paymentStatus: base?.paymentStatus || null }, 'original unpaid quote superseded by customer revision; payment records preserved')
     await audit(lead.id, 'customer_quote_revision_submitted', {
       baseQuoteId: draft.baseQuoteId, revisionQuoteId: revision.id, budget: draft.budget || null,
       itemCount: revision.items.length, originalTotal: base?.totalAmount ?? null, revisedTotal: revision.totalAmount,
     }, 'customer submitted product adjustments for admin review')
 
     await say(chatId,
-      `✅ <b>Thank you!</b> Your requested changes have been sent to our team for review.\n\nWe'll confirm your updated quote shortly — nothing changes until our team approves it. 🌿`)
+      `✅ <b>Thank you!</b> Your requested changes have been sent to our team for review.\n\nWe'll confirm your updated quote shortly — nothing changes until our team approves it.\n\n⚠️ Please don't pay using your previous payment link while your changes are being reviewed; we'll send you a fresh one with your updated quote. 🌿`)
     sendTelegramMessage(
       `🛍️ <b>Customer product adjustment request</b>\n\n` +
       `<b>Lead:</b> ${esc(lead.fullName)}\n` +
