@@ -1,6 +1,7 @@
 const prisma = require('../lib/prisma')
 const { sendTelegramToUser, sendTelegramMessage } = require('../services/telegramService')
-const { handleTelegramMessage } = require('../services/telegramSessionService')
+const { handleTelegramMessage, resetIntakeSession, goalReply } = require('../services/telegramSessionService')
+const { handleIntakeCallback } = require('../services/intakeCallbackService')
 const { isPostDiagnosisLead, classifyFollowUpIntent } = require('../services/telegramFollowUpService')
 const { processPaidEnrollment } = require('../services/academyOnboardingService')
 const { handlePremiumIntakeReply } = require('../services/premiumDeliveryService')
@@ -56,6 +57,7 @@ async function handleLeadWebhook(req, res) {
     const update = req.body
     if (update?.callback_query) {
       if (String(update.callback_query.data || '').startsWith('aj:')) return await handleAdjustCallback(update.callback_query, answerCallback)
+      if (String(update.callback_query.data || '').startsWith('in:')) return await handleIntakeCallback(update.callback_query)
       return await handleDiagnosisCallback(update.callback_query)
     }
     const message = update?.message
@@ -273,7 +275,9 @@ async function handleLeadWebhook(req, res) {
     console.log(`[LeadWebhook] intake route | chatId=${chatId} leadId=${lead?.id || 'anonymous'}`)
     const reply = await handleTelegramMessage(chatId, text)
     if (reply) {
-      const sendResult = await sendTelegramToUser(chatId, reply, LEAD_BOT_TOKEN)
+      // Intake replies are plain text, or { text, replyMarkup } when the question has tap options.
+      const out = typeof reply === 'string' ? { text: reply } : reply
+      const sendResult = await sendTelegramToUser(chatId, out.text, LEAD_BOT_TOKEN, out.replyMarkup ? { reply_markup: out.replyMarkup } : undefined)
       console.log(
         `[LeadWebhook] intake reply sent | chatId=${chatId} ` +
         `success=${sendResult.success} skipped=${sendResult.skipped || false} ` +
@@ -529,11 +533,7 @@ async function linkLead({ leadId, chatId, username, botToken }) {
   })
 
   // Pre-seed session so the user's next message is processed at ASK_GOAL
-  await prisma.telegramSession.upsert({
-    where: { userId: chatId },
-    update: { stage: 'ASK_GOAL', data: {}, completed: false },
-    create: { userId: chatId, stage: 'ASK_GOAL', data: {}, completed: false },
-  })
+  await resetIntakeSession(chatId) // archives any in-progress answers before resetting
 
   const firstName = lead.fullName.split(' ')[0]
 
@@ -541,8 +541,9 @@ async function linkLead({ leadId, chatId, username, botToken }) {
     chatId,
     `Hi ${firstName}! \ud83c\udf3f You\u2019re now connected to <b>MICAHSKIN</b>.\n\n` +
     `We\u2019re gathering a few details so our team can guide you properly.\n\n` +
-    `<b>What skin concerns would you like help with?</b> You can list more than one — the first is your main concern. Not sure? Just say "not sure".`,
-    botToken
+    goalReply(leadId).text,
+    botToken,
+    { reply_markup: goalReply(leadId).replyMarkup }
   )
 
   await sendTelegramMessage(
