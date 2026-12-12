@@ -25,6 +25,7 @@ const contentIntelligenceRouter = require('./routes/contentIntelligence')
 const marketSignalsRouter = require('./routes/marketSignals')
 const funnelEventsRouter = require('./routes/funnelEvents')
 const bundlesRouter = require('./routes/bundles')
+const miniAppRouter = require('./routes/miniapp')
 const adminUsersRouter = require('./routes/adminUsers')
 const { publicRouter: skinConcernsPublicRouter, adminRouter: skinConcernsAdminRouter } = require('./routes/skinConcerns')
 
@@ -190,6 +191,9 @@ app.use('/api/automation', automationRouter)
 // n8n-facing draft product ingestion — mounted BEFORE productsRouter so it's
 // matched first (avoids any ambiguity with productsRouter's own /:id routes).
 // Auth: x-automation-secret header (same gateway pattern as /api/automation).
+// Telegram Mini App API — authenticated per request by validated Telegram initData (no admin session).
+app.use('/api/miniapp', miniAppRouter)
+
 app.use('/api/products/ingest', productIngestRouter)
 
 // Product catalog, ingestion, matching, quotes

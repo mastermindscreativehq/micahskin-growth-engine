@@ -30,7 +30,9 @@ const mini = (extra = {}) => {
 }
 const P = env.prisma
 P.telegramSession = mini()
-P.skincareProduct = mini()
+const { productTable } = require('./helpers/catalogueFake')
+P.skincareProduct = productTable([])
+P.leadSkinConcern = mini()
 P.productQuoteItem = mini()
 const withItems = (q) => q && { ...q, items: P.productQuoteItem.rows.filter(i => i.quoteId === q.id).map(i => ({ ...i })) }
 P.productQuote = mini()
@@ -62,15 +64,17 @@ const cl = (o) => JSON.parse(JSON.stringify(o))
 
 beforeEach(() => {
   env.sent.telegram.length = 0; env.sent.admin.length = 0
-  for (const t of [P.lead, P.telegramSession, P.skincareProduct, P.productQuoteItem, P.productQuote, P.flowEventLog]) t.rows.length = 0
+  for (const t of [P.leadSkinConcern, P.lead, P.telegramSession, P.skincareProduct, P.productQuoteItem, P.productQuote, P.flowEventLog]) t.rows.length = 0
   chat = 'c1'
   lead = { id: 'L1', fullName: 'Ada <B>', telegramChatId: chat, status: 'new', telegramStage: 'diagnosis_sent', conversationMode: 'product_reco_active', currentFlow: 'product_quote_sent', quoteStatus: 'sent', diagnosisSent: true, createdAt: new Date() }
   P.lead.rows.push(lead)
+  const verified = { concernsSupported: ['acne'], keyIngredients: ['niacinamide'], description: 'Catalogue description', confidenceScore: 1, skinTypesSupported: [], contraindications: [], availabilityStatus: 'available', stockStatus: 'in_stock', sensitivityFriendly: false }
+  P.leadSkinConcern.rows.push({ id: 'lc1', leadId: 'L1', removedAt: null, source: 'customer_reported', isPrimary: true, createdAt: new Date(), concern: { slug: 'acne', name: 'Acne', concernType: 'cosmetic', clinicianEscalation: false, category: { slug: 'acne_congestion' } } })
   P.skincareProduct.rows.push(
-    { id: 'p1', productName: 'Vitamin C Serum', category: 'serum', price: 5000, isActive: true, reviewStatus: 'approved' },
-    { id: 'p2', productName: 'Gentle Cleanser', category: 'cleanser', price: 3000, isActive: true, reviewStatus: 'approved' },
-    { id: 'p3', productName: 'Retired Cream', category: 'moisturizer', price: 1000, isActive: false, reviewStatus: 'approved' },
-    { id: 'p4', productName: 'Draft Toner', category: 'toner', price: 1000, isActive: true, reviewStatus: 'pending_review' },
+    { ...verified, id: 'p1', productName: 'Vitamin C Serum', category: 'serum', price: 5000, isActive: true, reviewStatus: 'approved' },
+    { ...verified, id: 'p2', productName: 'Gentle Cleanser', category: 'cleanser', price: 3000, isActive: true, reviewStatus: 'approved' },
+    { ...verified, id: 'p3', productName: 'Retired Cream', category: 'moisturizer', price: 1000, isActive: false, reviewStatus: 'approved' },
+    { ...verified, id: 'p4', productName: 'Draft Toner', category: 'toner', price: 1000, isActive: true, reviewStatus: 'pending_review' },
   )
   baseQ.rows.push({ id: 'Q1', leadId: 'L1', status: 'sent', totalAmount: 11000, currency: 'NGN', reviewedAt: new Date(), reviewedBy: 'admin', sentAt: new Date(), paymentStatus: 'pending', paidAt: null, checkoutUrl: 'https://pay/x', paymentReference: 'ref1', createdAt: new Date() })
   P.productQuoteItem.rows.push(
@@ -91,7 +95,7 @@ test('sent quote carries the 🛍️ Adjust My Products button bound to that quo
 })
 
 test('all callback data stays within Telegram\'s 64-byte limit', async () => {
-  P.skincareProduct.rows.push({ id: 'ckxyzabcdefghijklmnopqrst', productName: 'Long', category: 'x', price: 100, isActive: true, reviewStatus: 'approved' })
+  P.skincareProduct.rows.push({ ...P.skincareProduct.rows[0], id: 'ckxyzabcdefghijklmnopqrst', productName: 'Long', category: 'x', price: 100 })
   await tap('aj:o:Q1'); await tap('aj:p:0')
   for (const m of env.sent.telegram.filter(m => m.extra?.reply_markup))
     for (const b of m.extra.reply_markup.inline_keyboard.flat()) assert.ok(Buffer.byteLength(b.callback_data) <= 64, b.callback_data)

@@ -247,4 +247,4 @@ async function matchCatalogueForAssessment({ concerns, contextText = '', precaut
   return { matches: top, excluded, reason: top.length ? null : 'no_verified_suitable_product' }
 }
 
-module.exports = { matchProductsForLead, matchProductsForLeadId, scoreProduct, evaluateProduct, matchCatalogueForAssessment }
+module.exports = { matchProductsForLead, matchProductsForLeadId, scoreProduct, evaluateProduct, matchCatalogueForAssessment, PRODUCT_KEYS, detectSkinTypes }

@@ -17,6 +17,8 @@
 const prisma = require('../lib/prisma')
 const { sendTelegramToUser, sendTelegramMessage } = require('./telegramService')
 const { createCustomerRevisionQuote, QuoteEditError, MAX_ITEM_QTY } = require('./productQuoteService')
+const { listEligibleProducts, getEligibleProductsByIds } = require('./productEligibilityService')
+const { miniAppUrl } = require('./miniAppAuthService')
 
 const NS = 'aj'
 const PAGE_SIZE = 5
@@ -93,22 +95,22 @@ function panel(draft) {
 
 const showPanel = (chatId, draft) => { const p = panel(draft); return say(chatId, p.text, p.extra) }
 
-async function showCatalogue(chatId, draft, page) {
+async function showCatalogue(chatId, draft, page, lead) {
   const inDraft = new Set(draft.items.map(i => i.productId).filter(Boolean))
-  const all = (await prisma.skincareProduct.findMany({
-    where: { isActive: true, reviewStatus: 'approved' }, orderBy: { productName: 'asc' },
-  })).filter(p => p.price > 0 && !inDraft.has(p.id) && `${NS}:a:${p.id}`.length <= 64)
+  // Concern-aware: only products eligible for THIS customer's recorded concerns (never the whole catalogue).
+  const { products } = await listEligibleProducts(lead.id, { limit: 50, excludeIds: [...inDraft] })
+  const all = products.filter(p => `${NS}:a:${p.id}`.length <= 64)
   const pages = Math.max(1, Math.ceil(all.length / PAGE_SIZE))
   const pg = Math.min(Math.max(0, page), pages - 1)
   const slice = all.slice(pg * PAGE_SIZE, pg * PAGE_SIZE + PAGE_SIZE)
-  if (!slice.length) return say(chatId, 'No more products are available to add right now.', { reply_markup: { inline_keyboard: [[{ text: '⬅️ Back to my list', callback_data: `${NS}:v` }]] } })
-  const kb = slice.map(p => [{ text: `➕ ${String(p.productName).slice(0, 40)} — ${naira(p.price)}`, callback_data: `${NS}:a:${p.id}` }])
+  if (!slice.length) return say(chatId, 'No more products matching your skin concerns are available to add right now.', { reply_markup: { inline_keyboard: [[{ text: '⬅️ Back to my list', callback_data: `${NS}:v` }]] } })
+  const kb = slice.map(p => [{ text: `➕ ${String(p.name).slice(0, 40)} — ${naira(p.price)}`, callback_data: `${NS}:a:${p.id}` }])
   const nav = []
   if (pg > 0) nav.push({ text: '◀️ Prev', callback_data: `${NS}:p:${pg - 1}` })
   if (pg < pages - 1) nav.push({ text: 'Next ▶️', callback_data: `${NS}:p:${pg + 1}` })
   if (nav.length) kb.push(nav)
   kb.push([{ text: '⬅️ Back to my list', callback_data: `${NS}:v` }])
-  return say(chatId, `<b>Add a product</b> (page ${pg + 1}/${pages})\nTap a product to add it.`, { reply_markup: { inline_keyboard: kb } })
+  return say(chatId, `<b>Add a product</b> (page ${pg + 1}/${pages})\nProducts matched to your recorded skin concerns. Tap one to add it.`, { reply_markup: { inline_keyboard: kb } })
 }
 
 // ── Gate ──────────────────────────────────────────────────────────────────────
@@ -154,7 +156,7 @@ async function handleAdjustCallback(cb, answer) {
 
   switch (act) {
     case 'v': await answer(cb.id); return showPanel(chatId, draft)
-    case 'p': await answer(cb.id); return showCatalogue(chatId, draft, Number(a1) || 0)
+    case 'p': await answer(cb.id); return showCatalogue(chatId, draft, Number(a1) || 0, lead)
     case 'a': return addProduct(cb, answer, lead, chatId, draft, a1)
     case 'q': case 'r': return editItem(cb, answer, lead, chatId, draft, act, a1, a2, a3)
     case 'b': {
@@ -179,6 +181,15 @@ async function openAdjust(cb, answer, lead, chatId, quoteId) {
   if (quote.paymentStatus === 'paid' || quote.paidAt) return answer(cb.id, 'This order is already paid. Please message our team for any changes.')
   if (await hasPendingReview(lead.id)) return answer(cb.id, 'Our team is already reviewing your changes 🌿')
 
+  // Mini App configured: ONE compact message with a web_app button replaces the callback panel.
+  const url = miniAppUrl(quote.id)
+  if (url) {
+    await answer(cb.id)
+    return say(chatId, '🛍️ <b>Adjust My Products</b>\nTap below to edit quantities, remove items, add matching products and set your budget — then submit everything in one go.', {
+      reply_markup: { inline_keyboard: [[{ text: '🛍️ Open Product Editor', web_app: { url } }]] },
+    })
+  }
+
   let draft = await loadActiveDraft(lead.id)
   if (!draft || draft.baseQuoteId !== quote.id) {
     draft = {
@@ -197,8 +208,9 @@ async function openAdjust(cb, answer, lead, chatId, quoteId) {
 
 async function addProduct(cb, answer, lead, chatId, draft, productId) {
   const product = productId ? await prisma.skincareProduct.findUnique({ where: { id: productId } }) : null
-  if (!product || product.isActive === false || (product.reviewStatus && product.reviewStatus !== 'approved') || !(product.price > 0)) {
-    return answer(cb.id, 'That product is no longer available')
+  const eligible = productId ? (await getEligibleProductsByIds(lead.id, [productId])).get(productId) : null
+  if (!product || !eligible) {
+    return answer(cb.id, 'That product is not available for your skin concerns')
   }
   if (draft.items.some(i => i.productId === product.id)) { await answer(cb.id, 'Already in your list'); return showPanel(chatId, draft) }
   if (draft.items.length >= 20) return answer(cb.id, 'Your list is full')
@@ -237,30 +249,14 @@ async function submit(cb, answer, lead, chatId, verRaw) {
     const draft = session?.data
     if (!draft || Number(verRaw) !== draft.ver) { await release(); await answer(cb.id, 'Your list changed — please review it again'); return draft ? showPanel(chatId, draft) : null }
 
-    const base = await prisma.productQuote.findUnique({ where: { id: draft.baseQuoteId }, include: { items: true } })
-    const revision = await createCustomerRevisionQuote({
-      leadId: lead.id, baseQuoteId: draft.baseQuoteId, budget: draft.budget,
-      selections: draft.items.map(i => ({ baseItemId: i.baseItemId || undefined, productId: i.baseItemId ? undefined : i.productId, quantity: i.qty })),
-    })
-    await dropDraft(lead.id)
+    const selections = draft.items.map(i => ({ baseItemId: i.baseItemId || undefined, productId: i.baseItemId ? undefined : i.productId, quantity: i.qty }))
+    const newIds = selections.filter(x => x.productId).map(x => x.productId)
+    if (newIds.length) {
+      const ok = await getEligibleProductsByIds(lead.id, newIds)
+      if (newIds.some(id => !ok.has(id))) throw new QuoteEditError('A selected product is not available for your skin concerns', 422)
+    }
+    await submitRevision({ lead, chatId, baseQuoteId: draft.baseQuoteId, selections, budget: draft.budget, channel: 'telegram_buttons' })
     await answer(cb.id, 'Submitted ✅')
-
-    await audit(lead.id, 'quote_superseded', { quoteId: draft.baseQuoteId, supersededBy: revision.id, paymentStatus: base?.paymentStatus || null }, 'original unpaid quote superseded by customer revision; payment records preserved')
-    await audit(lead.id, 'customer_quote_revision_submitted', {
-      baseQuoteId: draft.baseQuoteId, revisionQuoteId: revision.id, budget: draft.budget || null,
-      itemCount: revision.items.length, originalTotal: base?.totalAmount ?? null, revisedTotal: revision.totalAmount,
-    }, 'customer submitted product adjustments for admin review')
-
-    await say(chatId,
-      `✅ <b>Thank you!</b> Your requested changes have been sent to our team for review.\n\nWe'll confirm your updated quote shortly — nothing changes until our team approves it.\n\n⚠️ Please don't pay using your previous payment link while your changes are being reviewed; we'll send you a fresh one with your updated quote. 🌿`)
-    sendTelegramMessage(
-      `🛍️ <b>Customer product adjustment request</b>\n\n` +
-      `<b>Lead:</b> ${esc(lead.fullName)}\n` +
-      `<b>Original quote:</b> ...${String(draft.baseQuoteId).slice(-8)} (${naira(base?.totalAmount)})\n` +
-      `<b>Revised request:</b> ...${String(revision.id).slice(-8)} (${naira(revision.totalAmount)})\n` +
-      `<b>Preferred budget:</b> ${draft.budget ? naira(draft.budget) : 'not specified'}\n\n` +
-      `Review in CRM → Product Quote (Super Admin approval required).`
-    ).catch(() => {})
     return null
   } catch (err) {
     await release()
@@ -272,6 +268,35 @@ async function submit(cb, answer, lead, chatId, verRaw) {
     console.error('[ProductAdjust] submit failed:', err.message)
     return answer(cb.id, 'Something went wrong — please try again')
   }
+}
+
+/**
+ * Single place that turns validated selections into a customer revision: creates the pending_review quote via the
+ * existing revision/supersede logic, audits, sends ONE confirmation to the customer and notifies admin.
+ * Shared by the legacy button flow and the Telegram Mini App. Never approves or sends a quote.
+ */
+async function submitRevision({ lead, chatId, baseQuoteId, selections, budget, channel }) {
+  const base = await prisma.productQuote.findUnique({ where: { id: baseQuoteId }, include: { items: true } })
+  const revision = await createCustomerRevisionQuote({ leadId: lead.id, baseQuoteId, budget, selections })
+  await dropDraft(lead.id)
+
+  await audit(lead.id, 'quote_superseded', { quoteId: baseQuoteId, supersededBy: revision.id, paymentStatus: base?.paymentStatus || null }, 'original unpaid quote superseded by customer revision; payment records preserved')
+  await audit(lead.id, 'customer_quote_revision_submitted', {
+    baseQuoteId, revisionQuoteId: revision.id, budget: budget || null, channel,
+    itemCount: revision.items.length, originalTotal: base?.totalAmount ?? null, revisedTotal: revision.totalAmount,
+  }, 'customer submitted product adjustments for admin review')
+
+  await say(chatId,
+    `✅ <b>Thank you!</b> Your requested changes have been sent to our team for review.\n\nWe'll confirm your updated quote shortly — nothing changes until our team approves it.\n\n⚠️ Please don't pay using your previous payment link while your changes are being reviewed; we'll send you a fresh one with your updated quote. 🌿`)
+  sendTelegramMessage(
+    `🛍️ <b>Customer product adjustment request</b>\n\n` +
+    `<b>Lead:</b> ${esc(lead.fullName)}\n` +
+    `<b>Original quote:</b> ...${String(baseQuoteId).slice(-8)} (${naira(base?.totalAmount)})\n` +
+    `<b>Revised request:</b> ...${String(revision.id).slice(-8)} (${naira(revision.totalAmount)})\n` +
+    `<b>Preferred budget:</b> ${budget ? naira(budget) : 'not specified'}\n\n` +
+    `Review in CRM → Product Quote (Super Admin approval required).`
+  ).catch(() => {})
+  return revision
 }
 
 // ── Budget text capture ───────────────────────────────────────────────────────
@@ -310,4 +335,4 @@ async function consumeBudgetText(lead, text, chatId) {
   return true
 }
 
-module.exports = { handleAdjustCallback, handleAdjustText, parseBudget, NS }
+module.exports = { handleAdjustCallback, handleAdjustText, parseBudget, NS, submitRevision, resolveLead, blockedReason, hasPendingReview, MIN_BUDGET, MAX_BUDGET }
